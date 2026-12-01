@@ -22,6 +22,41 @@ export function escapeIcsText(text: string): string {
 }
 
 /**
+ * Folds a content line per RFC 5545 section 3.1: lines longer than 75 octets
+ * (UTF-8 bytes) are split with CRLF followed by a single space. Multi-byte
+ * characters are never split across lines.
+ */
+export function foldIcsLine(line: string): string {
+  const encoder = new TextEncoder();
+  const MAX_OCTETS = 75;
+
+  if (encoder.encode(line).length <= MAX_OCTETS) return line;
+
+  const parts: string[] = [];
+  let current = "";
+  let currentBytes = 0;
+  let limit = MAX_OCTETS;
+
+  for (const char of line) {
+    const charBytes = encoder.encode(char).length;
+    if (currentBytes + charBytes > limit) {
+      parts.push(current);
+      current = "";
+      currentBytes = 0;
+      // Continuation lines carry a leading space, which counts toward the 75 octets.
+      limit = MAX_OCTETS - 1;
+    }
+    current += char;
+    currentBytes += charBytes;
+  }
+  parts.push(current);
+
+  return parts
+    .map((part, index) => (index === 0 ? part : ` ${part}`))
+    .join("\r\n");
+}
+
+/**
  * Formats a Date object into UTC iCalendar timestamp format (YYYYMMDDTHHMMSSZ).
  */
 export function formatToUtcString(date: Date): string {
@@ -93,7 +128,7 @@ export function buildIcsFile(event: CalendarEventInput): string | null {
     "END:VCALENDAR",
   ];
 
-  return lines.join("\r\n") + "\r\n";
+  return lines.map(foldIcsLine).join("\r\n") + "\r\n";
 }
 
 /**

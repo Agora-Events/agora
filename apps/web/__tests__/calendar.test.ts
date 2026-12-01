@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   escapeIcsText,
+  foldIcsLine,
   formatToUtcString,
   parseEventDate,
   buildIcsFile,
@@ -17,6 +18,40 @@ describe("calendar utils", () => {
 
     it("returns empty string for empty input", () => {
       expect(escapeIcsText("")).toBe("");
+    });
+  });
+
+  describe("foldIcsLine", () => {
+    it("leaves a short line unchanged", () => {
+      const line = "SUMMARY:Short title";
+      expect(foldIcsLine(line)).toBe(line);
+    });
+
+    it("folds a long ASCII line into 75-octet segments with leading spaces", () => {
+      const line = "DESCRIPTION:" + "a".repeat(200);
+      const folded = foldIcsLine(line);
+      const segments = folded.split("\r\n");
+
+      expect(segments[0]).toHaveLength(75);
+      for (const segment of segments.slice(1)) {
+        expect(segment.startsWith(" ")).toBe(true);
+        expect(Buffer.byteLength(segment, "utf8")).toBeLessThanOrEqual(75);
+      }
+      // Unfolding (remove CRLF + single space) restores the original line.
+      expect(folded.replace(/\r\n /g, "")).toBe(line);
+    });
+
+    it("never splits multi-byte characters and measures octets in UTF-8", () => {
+      const line = "DESCRIPTION:" + "ñ日🎉".repeat(60);
+      const folded = foldIcsLine(line);
+      const segments = folded.split("\r\n");
+
+      expect(segments.length).toBeGreaterThan(1);
+      for (const segment of segments) {
+        expect(Buffer.byteLength(segment.startsWith(" ") ? segment.slice(1) : segment, "utf8")).toBeLessThanOrEqual(75);
+        expect(segment).not.toContain("\uFFFD");
+      }
+      expect(folded.replace(/\r\n /g, "")).toBe(line);
     });
   });
 
@@ -80,6 +115,19 @@ describe("calendar utils", () => {
       expect(ics).toContain("DTEND:20261117T200000Z");
       expect(ics).toContain("END:VEVENT");
       expect(ics).toContain("END:VCALENDAR");
+    });
+
+    it("folds long DESCRIPTION lines to 75 octets", () => {
+      const event = {
+        title: "Long",
+        description: "x".repeat(300),
+        startsAt: "2026-11-17T10:00:00Z",
+      };
+      const ics = buildIcsFile(event)!;
+      for (const line of ics.split("\r\n")) {
+        expect(Buffer.byteLength(line, "utf8")).toBeLessThanOrEqual(75);
+      }
+      expect(ics.replace(/\r\n /g, "")).toContain(`DESCRIPTION:${"x".repeat(300)}`);
     });
 
     it.each([0, "event-123"])("keeps the UID when event %s is rescheduled", (id) => {
