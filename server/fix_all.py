@@ -1,5 +1,7 @@
 import re
 
+import utils.transport
+import utils.session
 # 1. Fix src/routes/mod.rs
 with open("src/routes/mod.rs", "r") as f:
     data = f.read()
