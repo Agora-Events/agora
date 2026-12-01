@@ -3,9 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "next dev",
-    "build": "prisma generate && next build",
-    "start": "next start",
+    "dev": "node init && next dev",
+    "build": "node init && prisma generate && next build",
+    "start": "node init && next start",
     "lint": "eslint",
     "typecheck": "prisma generate && tsc --noEmit",
     "test": "vitest run",
@@ -16,7 +16,7 @@
     "postinstall": "node ../../scripts/fix-storybook-next.js",
     "storybook": "storybook dev -p 6006",
     "prebuild-storybook": "node ../../scripts/fix-storybook-next.js",
-    "build-storybook": "storybook build",
+    "build-storybook": "node init && storybook build",
     "chromatic": "chromatic --exit-zero-on-changes",
     "db:seed": "prisma db seed"
   },
