@@ -1,6 +1,4 @@
 node_modules
-.env
-.env.local
 .next
 dist
 
@@ -39,3 +37,4 @@ CHANGES.md
 
 # Local changelog
 CHANGES.md
+config.bat
