@@ -224,15 +224,30 @@ export async function purchaseResaleTicketWithFreighter(
   }
 
   const freighter = await import("@stellar/freighter-api");
-  const connection = await freighter.isConnected();
+  const connection: unknown = await freighter.isConnected();
   const isConnected =
-    typeof connection === "boolean" ? connection : Boolean(connection?.isConnected);
+    typeof connection === "boolean"
+      ? connection
+      : Boolean(
+          connection &&
+            typeof connection === "object" &&
+            "isConnected" in connection &&
+            (connection as { isConnected?: unknown }).isConnected,
+        );
   if (!isConnected) {
     throw new Error("Connect Freighter to purchase this resale ticket.");
   }
 
-  const access = await freighter.requestAccess();
-  const buyer = typeof access === "string" ? access : access?.address || "";
+  const access: unknown = await freighter.requestAccess();
+  const buyer =
+    typeof access === "string"
+      ? access
+      : access &&
+          typeof access === "object" &&
+          "address" in access &&
+          typeof (access as { address?: unknown }).address === "string"
+        ? (access as { address: string }).address
+        : "";
   if (!buyer) {
     throw new Error("Freighter did not provide an active wallet address.");
   }

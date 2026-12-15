@@ -32,7 +32,8 @@ export const POST = withErrorHandler(async (request: NextRequest) => {
     throwApiError("Invalid JSON payload", 400);
   }
 
-  const { eventId, quantity, buyerWallet, recipientWallet } = payload;
+  const { eventId, quantity, recipientWallet } = payload;
+  let { buyerWallet } = payload;
   const attribution = normalizeAttribution(payload.attribution);
 
   // Validation

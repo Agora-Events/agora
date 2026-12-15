@@ -1,10 +1,9 @@
-﻿"use client";
+"use client";
 
 import Link from "next/link";
 import Image from "next/image";
 import { Button } from "@/components/ui/button";
 import { BaseNav, type NavItem } from "./base-nav";
-import { useStellarNetwork } from "@/hooks/useStellarNetwork";
 import { NotificationDropdown } from "@/components/notifications/NotificationDropdown";
 import { useStellarNetwork } from "@/hooks/useStellarNetwork";
 import { NetworkSwitcher } from "@/components/layout/network-switcher";
@@ -67,9 +66,6 @@ const userCta = (
  * Only visible when NEXT_PUBLIC_STELLAR_NETWORK === "TESTNET".
  */
 function NetworkPill() {
-  const { isCorrectNetwork, currentNetwork, isLoading, requestNetworkSwitch } =
-    useStellarNetwork();
-function NetworkPill() {
   const { isCorrectNetwork, currentNetwork, isLoading, requestNetworkSwitch } = useStellarNetwork();
 
   if (process.env.NEXT_PUBLIC_STELLAR_NETWORK !== "TESTNET") return null;
@@ -93,9 +89,6 @@ function NetworkPill() {
       }`}
     >
       <span
-        className={`w-1.5 h-1.5 rounded-full ${
-          isCorrectNetwork ? "bg-green-500" : "bg-red-500"
-        }`}
         className={`w-1.5 h-1.5 rounded-full ${isCorrectNetwork ? "bg-green-500" : "bg-red-500"}`}
         aria-hidden="true"
       />
@@ -105,16 +98,8 @@ function NetworkPill() {
 }
 
 function UserEndSlot() {
-  const [notifications] = useState<any[]>([]);
-
-function UserEndSlot() {
   return (
     <>
-      {/* Network status pill — only visible on testnet builds */}
-      <NetworkPill />
-
-      <div className="relative">
-        <Link href="/notifications">
       {/* Testnet/Mainnet switcher */}
       <NetworkSwitcher />
 

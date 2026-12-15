@@ -7,12 +7,13 @@
 
 import type { Metadata, Viewport } from "next";
 import { Inter } from "next/font/google";
-import { cookies } from "next/headers";
-import { NextIntlClientProvider } from "next-intl";
+import { CookieBanner } from "@/components/layout/cookie-banner";
+import { LiveAnnouncer } from "@/components/ui/live-announcer";
+import { LocaleProvider } from "@/lib/i18n/locale-context";
+import { ThemeProvider } from "@/components/providers/theme-context";
+import { TestnetBanner } from "@/components/layout/testnet-banner";
+import { NetworkProvider } from "@/lib/stellar/network-context";
 import "./globals.css";
-
-const SUPPORTED_LOCALES = ["en", "es", "fr"] as const;
-type Locale = (typeof SUPPORTED_LOCALES)[number];
 
 const inter = Inter({
   variable: "--font-inter",
@@ -43,39 +44,50 @@ export const metadata: Metadata = {
   },
 };
 
-import { Suspense } from "react";
-import LoadingBar from "@/components/ui/loading-bar";
-import { ThemeProvider } from "@/components/providers/theme-context";
-import { AttributionCapture } from "@/components/analytics/attribution-capture";
-import { TestnetBanner } from "@/components/layout/testnet-banner";
+export const viewport: Viewport = {
+  themeColor: [
+    { media: "(prefers-color-scheme: light)", color: "#FFFBE9" },
+    { media: "(prefers-color-scheme: dark)", color: "#0f1115" },
+  ],
+};
 
 export default function RootLayout({
-export default async function RootLayout({
   children,
 }: Readonly<{
   children: React.ReactNode;
 }>) {
-  const cookieStore = await cookies();
-  const savedLocale = cookieStore.get("NEXT_LOCALE")?.value;
-  const locale: Locale =
-    SUPPORTED_LOCALES.find((supportedLocale) => supportedLocale === savedLocale) ??
-    "en";
-
   return (
-    <html lang={locale}>
+    <html lang="en" suppressHydrationWarning>
       <body className={`${inter.variable} antialiased`}>
+        <script
+          dangerouslySetInnerHTML={{
+            __html: `
+              (function() {
+                var theme = localStorage.getItem("theme");
+                if (!theme) {
+                  theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+                }
+                document.documentElement.setAttribute("data-theme", theme);
+              })();
+            `,
+          }}
+        />
         <a className="skip-link" href="#main-content">
           Skip to main content
         </a>
         <LocaleProvider>
-          <LiveAnnouncer />
-          {/* Testnet warning banner — Issue #1491.
-              TestnetBanner is a client component that self-gates on
-              NEXT_PUBLIC_STELLAR_NETWORK so it renders nothing in production. */}
-          <TestnetBanner />
-        <NextIntlClientProvider locale={locale}>
-          {children}
-        </NextIntlClientProvider>
+          <ThemeProvider>
+            <NetworkProvider>
+              <LiveAnnouncer />
+              {/* Testnet warning banner — Issue #1491.
+                  TestnetBanner is a client component that self-gates on
+                  NEXT_PUBLIC_STELLAR_NETWORK so it renders nothing in production. */}
+              <TestnetBanner />
+              {children}
+              <CookieBanner />
+            </NetworkProvider>
+          </ThemeProvider>
+        </LocaleProvider>
       </body>
     </html>
   );

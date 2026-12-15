@@ -5,13 +5,9 @@ import { Footer } from "@/components/layout/footer";
 import { buildMetadata } from "@/components/layout/seo";
 
 export const metadata: Metadata = buildMetadata({
-  title: { absolute: "Pricing | Agora" },
+  title: "Pricing",
   description: "Compare Agora plans and fees for event organizers.",
   path: "/pricing",
-  openGraph: {
-    title: "Pricing | Agora",
-    description: "Compare Agora plans and fees for event organizers.",
-  },
 });
 
 export default function PricingPage() {

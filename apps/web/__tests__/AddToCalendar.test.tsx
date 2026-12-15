@@ -19,7 +19,7 @@ const event = {
 };
 
 describe("AddToCalendar", () => {
-  const createObjectURL = vi.fn(() => "blob:mock-ics");
+  const createObjectURL = vi.fn<(obj: Blob | MediaSource) => string>(() => "blob:mock-ics");
   const revokeObjectURL = vi.fn();
   let clickSpy: ReturnType<typeof vi.spyOn>;
 
