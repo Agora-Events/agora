@@ -37,11 +37,11 @@ Cypress specs live in `cypress/integration/` at the repo root.
 # Start the app first (separate terminal)
 pnpm --filter web dev
 
-# Run all Cypress specs headlessly
-pnpm cy:run
+# Run all Cypress specs headlessly (against http://localhost:3000)
+pnpm exec cypress run
 
 # Open the interactive Cypress runner
-pnpm cy:open
+pnpm exec cypress open
 ```
 
 All backend API calls are stubbed with `cy.intercept()` — no live database required.
