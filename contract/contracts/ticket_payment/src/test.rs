@@ -11641,3 +11641,204 @@ fn test_governance_slippage_change_emits_event() {
     );
     assert_eq!(client.get_slippage(), 150);
 }
+
+// ─── Resale listing consistency (#1959, #1960, #1961) ───────────────────────
+
+/// Buys and confirms a ticket for `buyer` on `event_1`, then lists it for resale.
+fn buy_and_list_ticket(
+    env: &Env,
+    client: &TicketPaymentContractClient<'static>,
+    usdc_id: &Address,
+    buyer: &Address,
+    payment_id: &String,
+    ask_price: i128,
+) {
+    let amount = 1000_0000000i128;
+    token::StellarAssetClient::new(env, usdc_id).mint(buyer, &amount);
+    token::Client::new(env, usdc_id).approve(buyer, &client.address, &amount, &99999);
+    let (_secret, hash) = test_secret(env);
+    client.process_payment(
+        payment_id,
+        &String::from_str(env, "event_1"),
+        &String::from_str(env, "tier_1"),
+        buyer,
+        &None::<Address>,
+        usdc_id,
+        &amount,
+        &1u32,
+        &crate::types::PurchaseOptions {
+            code_preimage: None,
+            referrer: None,
+            discount_code: None,
+            affiliate_address: None,
+        },
+        &hash,
+    );
+    client.confirm_payment(payment_id, &String::from_str(env, "tx_resale"));
+    client.list_for_resale(payment_id, &ask_price);
+}
+
+fn resale_cancelled_events(
+    env: &Env,
+    contract: &Address,
+) -> soroban_sdk::Vec<crate::events::ResaleCancelledEvent> {
+    let mut out = soroban_sdk::Vec::new(env);
+    for (addr, topics, data) in env.events().all().iter() {
+        if &addr != contract || topics.is_empty() {
+            continue;
+        }
+        let topic: Result<crate::events::AgoraEvent, _> = topics.get(0).unwrap().try_into_val(env);
+        if topic == Ok(crate::events::AgoraEvent::ResaleCancelled) {
+            out.push_back(data.try_into_val(env).unwrap());
+        }
+    }
+    out
+}
+
+#[test]
+fn test_refund_cancels_active_resale_listing() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _admin, usdc_id, _, _) = setup_test(&env);
+    let seller = Address::generate(&env);
+    let payment_id = String::from_str(&env, "resale_refund_1");
+    buy_and_list_ticket(&env, &client, &usdc_id, &seller, &payment_id, 500_0000000);
+
+    client.set_event_dispute(&String::from_str(&env, "event_1"), &true);
+    client.admin_refund(&payment_id);
+
+    let events = resale_cancelled_events(&env, &client.address);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events.get(0).unwrap().seller, seller);
+
+    let listing = env
+        .as_contract(&client.address, || {
+            crate::resale::get_resale_listing(&env, payment_id.clone())
+        })
+        .unwrap();
+    assert_eq!(listing.status, crate::resale::ResaleStatus::Cancelled);
+}
+
+#[test]
+fn test_refund_of_unlisted_ticket_emits_no_resale_event() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _admin, usdc_id, _, _) = setup_test(&env);
+    let seller = Address::generate(&env);
+    let payment_id = String::from_str(&env, "resale_refund_2");
+    buy_and_list_ticket(&env, &client, &usdc_id, &seller, &payment_id, 500_0000000);
+    client.cancel_resale_listing(&payment_id);
+
+    client.set_event_dispute(&String::from_str(&env, "event_1"), &true);
+    client.admin_refund(&payment_id);
+
+    assert_eq!(resale_cancelled_events(&env, &client.address).len(), 0);
+    let payment = client.get_payment_status(&payment_id).unwrap();
+    assert_eq!(payment.status, PaymentStatus::Refunded);
+}
+
+#[test]
+fn test_purchase_resale_after_refund_fails_without_moving_tokens() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _admin, usdc_id, _, _) = setup_test(&env);
+    let seller = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let payment_id = String::from_str(&env, "resale_refund_3");
+    let ask_price = 500_0000000i128;
+    buy_and_list_ticket(&env, &client, &usdc_id, &seller, &payment_id, ask_price);
+
+    // Simulate a refund that left the listing behind (pre-#1961 state).
+    env.as_contract(&client.address, || {
+        let mut p = get_payment(&env, payment_id.clone()).unwrap();
+        p.status = PaymentStatus::Refunded;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Payment(payment_id.clone()), &p);
+    });
+
+    token::StellarAssetClient::new(&env, &usdc_id).mint(&buyer, &ask_price);
+    token::Client::new(&env, &usdc_id).approve(&buyer, &client.address, &ask_price, &99999);
+    let seller_before = token::Client::new(&env, &usdc_id).balance(&seller);
+
+    let result = client.try_purchase_resale_ticket(&payment_id, &buyer, &ask_price);
+    assert_eq!(
+        result,
+        Err(Ok(TicketPaymentError::ResaleListingNotActive.into()))
+    );
+    assert_eq!(token::Client::new(&env, &usdc_id).balance(&buyer), ask_price);
+    assert_eq!(token::Client::new(&env, &usdc_id).balance(&seller), seller_before);
+}
+
+#[test]
+fn test_purchase_resale_after_transfer_fails_and_keeps_owner() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _admin, usdc_id, _, _) = setup_test(&env);
+    let seller = Address::generate(&env);
+    let third_party = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let payment_id = String::from_str(&env, "resale_transfer_1");
+    let ask_price = 500_0000000i128;
+    buy_and_list_ticket(&env, &client, &usdc_id, &seller, &payment_id, ask_price);
+
+    // Simulate a transfer that bypassed the listing (pre-#1960 state).
+    env.as_contract(&client.address, || {
+        let mut p = get_payment(&env, payment_id.clone()).unwrap();
+        p.buyer_address = third_party.clone();
+        env.storage()
+            .persistent()
+            .set(&DataKey::Payment(payment_id.clone()), &p);
+    });
+
+    token::StellarAssetClient::new(&env, &usdc_id).mint(&buyer, &ask_price);
+    token::Client::new(&env, &usdc_id).approve(&buyer, &client.address, &ask_price, &99999);
+
+    let result = client.try_purchase_resale_ticket(&payment_id, &buyer, &ask_price);
+    assert_eq!(
+        result,
+        Err(Ok(TicketPaymentError::ResaleListingNotActive.into()))
+    );
+    assert_eq!(
+        client.get_payment_status(&payment_id).unwrap().buyer_address,
+        third_party
+    );
+    assert_eq!(token::Client::new(&env, &usdc_id).balance(&buyer), ask_price);
+}
+
+#[test]
+fn test_transfer_with_active_listing_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _admin, usdc_id, _, _) = setup_test(&env);
+    let seller = Address::generate(&env);
+    let to = Address::generate(&env);
+    let payment_id = String::from_str(&env, "resale_transfer_2");
+    buy_and_list_ticket(&env, &client, &usdc_id, &seller, &payment_id, 500_0000000);
+
+    let result = client.try_transfer_ticket(&payment_id, &to, &None);
+    assert_eq!(
+        result,
+        Err(Ok(TicketPaymentError::TicketAlreadyListed.into()))
+    );
+    assert_eq!(client.get_payment_status(&payment_id).unwrap().buyer_address, seller);
+}
+
+#[test]
+fn test_transfer_after_cancelling_listing_succeeds() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _admin, usdc_id, _, _) = setup_test(&env);
+    let seller = Address::generate(&env);
+    let to = Address::generate(&env);
+    let payment_id = String::from_str(&env, "resale_transfer_3");
+    buy_and_list_ticket(&env, &client, &usdc_id, &seller, &payment_id, 500_0000000);
+
+    client.cancel_resale_listing(&payment_id);
+    // Cover the transfer fee pulled from the current holder.
+    let fee_budget = 1000_0000000i128;
+    token::StellarAssetClient::new(&env, &usdc_id).mint(&seller, &fee_budget);
+    token::Client::new(&env, &usdc_id).approve(&seller, &client.address, &fee_budget, &99999);
+    client.transfer_ticket(&payment_id, &to, &None);
+    assert_eq!(client.get_payment_status(&payment_id).unwrap().buyer_address, to);
+}
