@@ -5,10 +5,21 @@
  * resulting ticket token, records the result into the local BLE mesh log
  * so it survives an offline gate, and gives the organizer immediate
  * haptic + audio feedback on approve/deny.
+ *
+ * Also supports a manual lookup fallback (keyed by order/ticket reference)
+ * for damaged or unreadable QR codes. Manual lookups are always verified
+ * against the organizer API before admission.
  */
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { View, Text, StyleSheet, SafeAreaView, ActivityIndicator } from 'react-native';
+import {
+  View,
+  Text,
+  StyleSheet,
+  SafeAreaView,
+  ActivityIndicator,
+  TextInput,
+} from 'react-native';
 import { useLocalSearchParams } from 'expo-router';
 import * as Haptics from 'expo-haptics';
 import { Audio } from 'expo-av';
@@ -16,11 +27,15 @@ import Colors from '@/constants/Colors';
 import Button from '@/components/ui/Button';
 import { readTicketTap, NfcTicketToken } from '@/services/nfcService';
 import { BleMeshService, CheckInResult } from '@/services/bleMeshService';
+import { organizerApi } from '@/services/organizerApi';
 
 /** How long the last scan result stays on screen before we re-arm the reader. */
 const RESULT_DISPLAY_MS = 1500;
 
 type ScanState = 'idle' | 'waiting' | 'approved' | 'denied';
+
+/** Distinct outcomes surfaced to the organizer for manual lookups. */
+type LookupOutcome = 'approved' | 'duplicate' | 'invalid' | 'already-used' | 'error';
 
 /** Stand-in for real signature/expiry validation against the event roster. */
 function validateTicketToken(token: NfcTicketToken): boolean {
@@ -29,12 +44,19 @@ function validateTicketToken(token: NfcTicketToken): boolean {
 }
 
 export default function GateScannerScreen() {
-  const { gateId } = useLocalSearchParams<{ gateId?: string }>();
+  const { gateId, eventId } = useLocalSearchParams<{ gateId?: string; eventId?: string }>();
   const resolvedGateId = gateId ?? 'gate-1';
+  // Explicit event context is required before any lookup or admission.
+  const resolvedEventId = eventId ?? '';
 
   const [state, setState] = useState<ScanState>('idle');
   const [lastTicketId, setLastTicketId] = useState<string | null>(null);
+  const [manualRef, setManualRef] = useState('');
+  const [lookupOutcome, setLookupOutcome] = useState<LookupOutcome | null>(null);
+  const [lookupMessage, setLookupMessage] = useState<string | null>(null);
+  const [lookupBusy, setLookupBusy] = useState(false);
   const meshRef = useRef<BleMeshService | null>(null);
+  const lookupInFlightRef = useRef(false);
 
   // Each organizer device gets a stable-for-session scanner id for gossip attribution.
   useEffect(() => {
@@ -91,6 +113,59 @@ export default function GateScannerScreen() {
     }
   }, [playFeedback, resolvedGateId]);
 
+  const handleManualLookup = useCallback(async () => {
+    const reference = manualRef.trim();
+    if (!resolvedEventId) {
+      setLookupOutcome('error');
+      setLookupMessage('Event context is required before lookup.');
+      return;
+    }
+    if (!reference) {
+      setLookupOutcome('invalid');
+      setLookupMessage('Enter an order or ticket reference.');
+      return;
+    }
+    // Guard against repeated submissions while a lookup is in flight.
+    if (lookupInFlightRef.current) return;
+    lookupInFlightRef.current = true;
+    setLookupBusy(true);
+    setLookupOutcome(null);
+    setLookupMessage(null);
+
+    try {
+      // Always verify through the organizer API; never admit on a local match.
+      const result = await organizerApi.verifyTicketReference({
+        eventId: resolvedEventId,
+        reference,
+        gateId: resolvedGateId,
+      });
+
+      const outcome: LookupOutcome = result.status;
+      setLookupOutcome(outcome);
+      setLookupMessage(result.message ?? null);
+
+      if (outcome === 'approved') {
+        meshRef.current?.recordCheckIn(result.ticketId ?? reference, resolvedGateId, 'approved');
+        setLastTicketId(result.ticketId ?? reference);
+        setState('approved');
+        await playFeedback('approved');
+      } else {
+        setState('denied');
+        await playFeedback('denied');
+      }
+    } catch (e) {
+      console.warn('Manual ticket lookup failed', e);
+      setLookupOutcome('error');
+      setLookupMessage('Lookup failed. Please try again.');
+      setState('denied');
+      await playFeedback('denied');
+    } finally {
+      lookupInFlightRef.current = false;
+      setLookupBusy(false);
+      setTimeout(() => setState('idle'), RESULT_DISPLAY_MS);
+    }
+  }, [manualRef, playFeedback, resolvedEventId, resolvedGateId]);
+
   const pendingCount = meshRef.current?.pendingCount ?? 0;
 
   return (
@@ -109,6 +184,34 @@ export default function GateScannerScreen() {
       {lastTicketId && <Text style={styles.ticketId}>Last: {lastTicketId}</Text>}
 
       <Button title="Tap to Scan" onPress={handleScan} disabled={state === 'waiting'} />
+
+      <View style={styles.manualSection}>
+        <Text style={styles.manualLabel}>Manual ticket lookup</Text>
+        <TextInput
+          style={styles.manualInput}
+          placeholder="Order or ticket reference"
+          placeholderTextColor={Colors.secondaryText}
+          value={manualRef}
+          onChangeText={setManualRef}
+          autoCapitalize="characters"
+          autoCorrect={false}
+          editable={!lookupBusy}
+        />
+        <Button
+          title={lookupBusy ? 'Verifying…' : 'Verify Reference'}
+          onPress={handleManualLookup}
+          disabled={lookupBusy || !resolvedEventId}
+        />
+        {!resolvedEventId && (
+          <Text style={styles.manualHint}>Event context unavailable — lookup disabled.</Text>
+        )}
+        {lookupOutcome && (
+          <Text style={[styles.lookupResult, lookupResultStyles[lookupOutcome]]}>
+            {lookupOutcomeLabel(lookupOutcome)}
+            {lookupMessage ? ` — ${lookupMessage}` : ''}
+          </Text>
+        )}
+      </View>
     </SafeAreaView>
   );
 }
@@ -117,6 +220,21 @@ function statusLabel(state: ScanState): string {
   if (state === 'approved') return 'APPROVED';
   if (state === 'denied') return 'DENIED';
   return 'Ready';
+}
+
+function lookupOutcomeLabel(outcome: LookupOutcome): string {
+  switch (outcome) {
+    case 'approved':
+      return 'APPROVED';
+    case 'duplicate':
+      return 'DUPLICATE';
+    case 'already-used':
+      return 'ALREADY USED';
+    case 'invalid':
+      return 'INVALID';
+    case 'error':
+      return 'ERROR';
+  }
 }
 
 const styles = StyleSheet.create({
@@ -139,6 +257,18 @@ const styles = StyleSheet.create({
   },
   statusText: { color: Colors.primaryText, fontSize: 24, fontWeight: '800' },
   ticketId: { color: Colors.secondaryText, marginBottom: 16 },
+  manualSection: { width: '100%', marginTop: 24 },
+  manualLabel: { color: Colors.primaryText, fontSize: 15, fontWeight: '600', marginBottom: 8 },
+  manualInput: {
+    backgroundColor: '#2C2C2E',
+    color: Colors.primaryText,
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    marginBottom: 12,
+  },
+  manualHint: { color: Colors.secondaryText, fontSize: 12, marginTop: 8 },
+  lookupResult: { fontSize: 14, fontWeight: '700', marginTop: 12 },
 });
 
 const statusStyles = StyleSheet.create({
@@ -146,4 +276,12 @@ const statusStyles = StyleSheet.create({
   waiting: { backgroundColor: '#2C2C2E' },
   approved: { backgroundColor: '#34C759' },
   denied: { backgroundColor: Colors.accentRed },
+});
+
+const lookupResultStyles = StyleSheet.create({
+  approved: { color: '#34C759' },
+  duplicate: { color: '#FF9F0A' },
+  'already-used': { color: '#FF9F0A' },
+  invalid: { color: Colors.accentRed },
+  error: { color: Colors.accentRed },
 });

@@ -5,10 +5,22 @@
  * Check-in / Check-out mode, point the camera at a ticket's QR code, and get
  * immediate color + haptic feedback while the scan is verified against
  * `/api/v1/tickets/:id/scan`, which prevents double entries server-side.
+ *
+ * A manual lookup fallback lets staff enter an order/ticket reference when a
+ * QR code is damaged or unavailable. Manual lookups are always verified
+ * through the organizer API and require an explicit event context.
  */
 
 import React, { useCallback, useRef, useState } from 'react';
-import { View, Text, StyleSheet, SafeAreaView, Pressable, ActivityIndicator } from 'react-native';
+import {
+  View,
+  Text,
+  StyleSheet,
+  SafeAreaView,
+  Pressable,
+  ActivityIndicator,
+  TextInput,
+} from 'react-native';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as Haptics from 'expo-haptics';
 import Colors from '@/constants/Colors';
@@ -69,6 +81,10 @@ export default function QrScannerScreen() {
   const [state, setState] = useState<ScanState>('scanning');
   const [message, setMessage] = useState<string>('Point the camera at a ticket QR code.');
   const [torch, setTorch] = useState(false);
+  const [eventId, setEventId] = useState('');
+  const [manualRef, setManualRef] = useState('');
+  const [manualOpen, setManualOpen] = useState(false);
+  const [manualBusy, setManualBusy] = useState(false);
   const lockedRef = useRef(false);
 
   const resolveScan = useCallback(async (next: ScanState, nextMessage: string) => {
@@ -141,6 +157,49 @@ export default function QrScannerScreen() {
     },
     [processScan]
   );
+
+  const handleManualLookup = useCallback(async () => {
+    if (manualBusy || lockedRef.current) return;
+
+    const trimmedEventId = eventId.trim();
+    const reference = manualRef.trim();
+
+    if (!trimmedEventId) {
+      await resolveScan('invalid', 'Select an event before looking up a ticket.');
+      return;
+    }
+
+    if (!reference) {
+      await resolveScan('invalid', 'Enter an order or ticket reference.');
+      return;
+    }
+
+    lockedRef.current = true;
+    setManualBusy(true);
+    setState('processing');
+    setMessage('Verifying ticket…');
+
+    try {
+      const { status, message: apiMessage } = await organizerApi.lookupTicket(reference, {
+        event_id: trimmedEventId,
+        mode,
+      });
+
+      if (status === 200) {
+        await resolveScan('success', apiMessage);
+      } else if (status === 409) {
+        await resolveScan('duplicate', apiMessage);
+      } else if (status === 404) {
+        await resolveScan('invalid', apiMessage || 'No ticket found for that reference.');
+      } else {
+        await resolveScan('invalid', apiMessage);
+      }
+    } catch {
+      await resolveScan('error', 'Could not reach the server. Check your connection and try again.');
+    } finally {
+      setManualBusy(false);
+    }
+  }, [eventId, manualRef, manualBusy, mode, resolveScan]);
 
   if (!permission) {
     return (
@@ -225,144 +284,165 @@ export default function QrScannerScreen() {
       </View>
 
       <View style={styles.footer} accessibilityLiveRegion="polite">
-        <Text
-          style={[styles.resultLabel, resultTextStyles[state]]}
-          accessibilityRole="header"
-          accessibilityLiveRegion="assertive"
-          accessibilityLabel={`Scan result: ${describeState(state)}`}
+        <Text style={styles.message}>{message}</Text>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={manualOpen ? 'Hide manual ticket lookup' : 'Show manual ticket lookup'}
+          accessibilityHint="Opens a form to look up a ticket by order or ticket reference"
+          style={styles.manualToggle}
+          onPress={() => setManualOpen((prev) => !prev)}
         >
-          {describeState(state)}
-        </Text>
-        <Text
-          style={styles.message}
-          accessibilityRole="text"
-          accessibilityLiveRegion="polite"
-        >
-          {message}
-        </Text>
+          <Text style={styles.manualToggleText}>
+            {manualOpen ? 'Hide manual lookup' : 'Manual lookup'}
+          </Text>
+        </Pressable>
+
+        {manualOpen && (
+          <View style={styles.manualPanel}>
+            <TextInput
+              style={styles.input}
+              value={eventId}
+              onChangeText={setEventId}
+              placeholder="Event ID (required)"
+              placeholderTextColor={Colors.secondaryText}
+              autoCapitalize="none"
+              autoCorrect={false}
+              accessibilityLabel="Event ID"
+              accessibilityHint="Enter the event ID this ticket belongs to"
+            />
+            <TextInput
+              style={styles.input}
+              value={manualRef}
+              onChangeText={setManualRef}
+              placeholder="Order or ticket reference"
+              placeholderTextColor={Colors.secondaryText}
+              autoCapitalize="characters"
+              autoCorrect={false}
+              accessibilityLabel="Order or ticket reference"
+              accessibilityHint="Enter the order or ticket reference printed on the ticket"
+            />
+            <Button
+              title={manualBusy ? 'Verifying…' : 'Verify ticket'}
+              onPress={handleManualLookup}
+              disabled={manualBusy || state === 'processing'}
+              accessibilityRole="button"
+              accessibilityLabel="Verify ticket"
+              accessibilityHint="Verifies the entered reference with the organizer API"
+            />
+          </View>
+        )}
       </View>
     </View>
   );
 }
 
-function describeState(state: ScanState): string {
-  switch (state) {
-    case 'success':
-      return 'ADMITTED';
-    case 'duplicate':
-      return 'DUPLICATE';
-    case 'invalid':
-      return 'INVALID';
-    case 'expired':
-      return 'EXPIRED';
-    case 'error':
-      return 'OFFLINE';
-    case 'processing':
-      return 'CHECKING…';
-    default:
-      return 'READY';
-  }
-}
+const targetStyles: Record<ScanState, object> = {
+  scanning: {},
+  processing: {},
+  success: {},
+  duplicate: {},
+  invalid: {},
+  expired: {},
+  error: {},
+};
 
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: Colors.darkBackground,
+    backgroundColor: Colors.background,
   },
-  title: { color: Colors.primaryText, fontSize: 22, fontWeight: '700', textAlign: 'center', marginTop: 40 },
+  title: {
+    fontSize: 20,
+    fontWeight: '700',
+    color: Colors.primaryText,
+    marginBottom: 8,
+  },
   subtitle: {
-    color: Colors.secondaryText,
     fontSize: 14,
-    textAlign: 'center',
-    marginTop: 12,
-    marginBottom: 24,
-    paddingHorizontal: 32,
+    color: Colors.secondaryText,
+    marginBottom: 16,
   },
   modeRow: {
     flexDirection: 'row',
-    padding: 16,
+    alignItems: 'center',
+    padding: 12,
     gap: 8,
   },
   modeButton: {
-    flex: 1,
-    paddingVertical: 10,
+    paddingVertical: 8,
+    paddingHorizontal: 14,
     borderRadius: 8,
-    alignItems: 'center',
-    backgroundColor: '#1E1E20',
+    backgroundColor: Colors.surface,
   },
   modeButtonActive: {
-    backgroundColor: Colors.primaryYellow,
+    backgroundColor: Colors.primary,
   },
   modeButtonText: {
     color: Colors.primaryText,
     fontWeight: '600',
   },
   modeButtonTextActive: {
-    color: Colors.darkBackground,
+    color: Colors.background,
   },
   torchButton: {
-    paddingHorizontal: 12,
-    paddingVertical: 10,
+    marginLeft: 'auto',
+    paddingVertical: 8,
+    paddingHorizontal: 14,
     borderRadius: 8,
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: '#1E1E20',
+    backgroundColor: Colors.surface,
   },
   torchButtonActive: {
-    backgroundColor: Colors.primaryYellow,
+    backgroundColor: Colors.primary,
   },
   torchButtonText: {
     color: Colors.primaryText,
     fontWeight: '600',
-    fontSize: 13,
   },
   torchButtonTextActive: {
-    color: Colors.darkBackground,
+    color: Colors.background,
   },
   cameraWrapper: {
     flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
     overflow: 'hidden',
   },
   target: {
-    width: 240,
-    height: 240,
-    borderRadius: 16,
-    borderWidth: 4,
+    position: 'absolute',
+    top: '25%',
+    left: '15%',
+    width: '70%',
+    height: '50%',
+    borderWidth: 2,
+    borderColor: Colors.primary,
+    borderRadius: 12,
   },
   footer: {
-    padding: 24,
-    alignItems: 'center',
-  },
-  resultLabel: {
-    fontSize: 24,
-    fontWeight: '800',
-    marginBottom: 6,
+    padding: 16,
+    gap: 12,
   },
   message: {
-    color: Colors.secondaryText,
-    fontSize: 13,
+    fontSize: 15,
+    color: Colors.primaryText,
     textAlign: 'center',
   },
-});
-
-const targetStyles = StyleSheet.create({
-  scanning: { borderColor: Colors.primaryYellow },
-  processing: { borderColor: Colors.primaryYellow },
-  success: { borderColor: '#34C759' },
-  duplicate: { borderColor: Colors.accentRed },
-  invalid: { borderColor: Colors.accentRed },
-  expired: { borderColor: '#FF9500' },
-  error: { borderColor: '#FF9500' },
-});
-
-const resultTextStyles = StyleSheet.create({
-  scanning: { color: Colors.primaryText },
-  processing: { color: Colors.primaryText },
-  success: { color: '#34C759' },
-  duplicate: { color: Colors.accentRed },
-  invalid: { color: Colors.accentRed },
-  expired: { color: '#FF9500' },
-  error: { color: '#FF9500' },
+  manualToggle: {
+    alignSelf: 'center',
+    paddingVertical: 6,
+    paddingHorizontal: 12,
+  },
+  manualToggleText: {
+    color: Colors.primary,
+    fontWeight: '600',
+  },
+  manualPanel: {
+    gap: 10,
+  },
+  input: {
+    borderWidth: 1,
+    borderColor: Colors.border,
+    borderRadius: 8,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    color: Colors.primaryText,
+    backgroundColor: Colors.surface,
+  },
 });
