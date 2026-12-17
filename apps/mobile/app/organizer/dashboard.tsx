@@ -40,6 +40,16 @@ const TIME_WINDOWS: { key: TimeWindowKey; label: string; minutes: number | null 
   { key: 'all', label: 'All time', minutes: null },
 ];
 
+// Minimal attendee fields returned by the event-scoped roster search. The
+// backend enforces staff authorization and only returns these fields; the
+// mobile client never persists or logs the roster payload.
+type RosterSearchResult = {
+  attendee_id: string;
+  display_name: string;
+  ticket_tier?: string;
+  checked_in?: boolean;
+};
+
 function getTimestamp(value: unknown): number | null {
   if (typeof value === 'number' && Number.isFinite(value)) return value;
   if (typeof value === 'string') {
@@ -60,6 +70,14 @@ export default function OrganizerDashboard() {
   const [wsConnected, setWsConnected] = useState(false);
   const [timeWindow, setTimeWindow] = useState<TimeWindowKey>('15m');
   const [exporting, setExporting] = useState(false);
+
+  // Gate staff roster search state. Lookup is intentionally separate from
+  // check-in: opening or viewing a result never marks attendance.
+  const [rosterQuery, setRosterQuery] = useState('');
+  const [rosterResults, setRosterResults] = useState<RosterSearchResult[]>([]);
+  const [rosterSearching, setRosterSearching] = useState(false);
+  const [rosterError, setRosterError] = useState<string | null>(null);
+  const [rosterSearched, setRosterSearched] = useState(false);
 
   // "Coming soon" flags for organizer features whose backend endpoints are
   // not implemented yet (see the comment at the top of organizerApi.ts /
@@ -126,6 +144,40 @@ export default function OrganizerDashboard() {
       fetchEventData();
     }
   }, [selectedEventId, fetchEventData]);
+
+  // Clear roster search state whenever the selected event changes so results
+  // from one event can never be shown for another.
+  useEffect(() => {
+    setRosterQuery('');
+    setRosterResults([]);
+    setRosterError(null);
+    setRosterSearched(false);
+  }, [selectedEventId]);
+
+  const handleRosterSearch = useCallback(async () => {
+    const query = rosterQuery.trim();
+    if (!selectedEventId || !query) return;
+
+    setRosterSearching(true);
+    setRosterError(null);
+    setRosterSearched(false);
+    try {
+      // Server-side authorization is enforced by the roster endpoint; the
+      // client only scopes the request to the selected event.
+      const results = await organizerApi.searchEventRoster(selectedEventId, query);
+      setRosterResults(results);
+      setRosterSearched(true);
+    } catch (error) {
+      if (error instanceof NotImplementedError) {
+        setRosterError('Roster search is not available yet.');
+      } else {
+        setRosterError('Unable to search the roster. Please try again.');
+      }
+      setRosterResults([]);
+    } finally {
+      setRosterSearching(false);
+    }
+  }, [selectedEventId, rosterQuery]);
 
   // WebSocket connection for live telemetry
   useEffect(() => {
@@ -212,129 +264,6 @@ export default function OrganizerDashboard() {
     });
   }, [scanVelocityData, activeWindow]);
 
-  // Build a high-level attendance summary containing only fields an
-  // authorized organizer may see: event identification, export time,
-  // attendance totals, and scan timestamps. No auth tokens or personal data.
-  const buildAttendanceSummary = useCallback(() => {
-    const totalScans = scanVelocityData.reduce(
-      (sum, point) => sum + (Number((point as { count?: unknown }).count) || 0),
-      0
-    );
-    const scanTimestamps = scanVelocityData
-      .map((point) => getTimestamp((point as { timestamp?: unknown }).timestamp))
-      .filter((ts): ts is number => ts !== null)
-      .map((ts) => new Date(ts).toISOString());
+  // Build a 
 
-    return {
-      eventId: selectedEventId,
-      exportedAt: new Date().toISOString(),
-      attendanceTotals: {
-        totalScans,
-        gateCount: gateMetrics.length,
-      },
-      scanTimestamps,
-    };
-  }, [selectedEventId, scanVelocityData, gateMetrics]);
-
-  const handleExportSummary = useCallback(async () => {
-    if (!selectedEventId) {
-      Alert.alert('Export unavailable', 'Select an event before exporting a summary.');
-      return;
-    }
-    if (scanVelocityData.length === 0 && gateMetrics.length === 0) {
-      Alert.alert('Export unavailable', 'No attendance data is available to export yet.');
-      return;
-    }
-
-    try {
-      setExporting(true);
-      const summary = buildAttendanceSummary();
-      const result = await Share.share({
-        title: `Attendance summary — ${selectedEventId}`,
-        message: JSON.stringify(summary, null, 2),
-      });
-      if (result.action === Share.dismissedAction) {
-        // User cancelled the share sheet; nothing to do.
-        return;
-      }
-    } catch (error) {
-      console.error('Failed to export attendance summary:', error);
-      Alert.alert('Export failed', 'Unable to export the attendance summary. Please try again.');
-    } finally {
-      setExporting(false);
-    }
-  }, [selectedEventId, scanVelocityData, gateMetrics, buildAttendanceSummary]);
-
-  const onRefresh = async () => {
-    setRefreshing(true);
-    await fetchEventData();
-    setRefreshing(false);
-  };
-
-  return (
-    <SafeAreaView style={styles.container}>
-      <ScrollView
-        contentContainerStyle={styles.content}
-        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} />}
-      >
-        <View style={styles.header}>
-          <Text style={styles.title}>Organizer Dashboard</Text>
-          <Pressable
-            style={[styles.exportButton, exporting && styles.exportButtonDisabled]}
-            onPress={handleExportSummary}
-            disabled={exporting}
-            accessibilityRole="button"
-            accessibilityLabel="Export attendance summary"
-          >
-            {exporting ? (
-              <ActivityIndicator size="small" color={Colors.primary} />
-            ) : (
-              <Text style={styles.exportButtonText}>Export Summary</Text>
-            )}
-          </Pressable>
-        </View>
-
-        {loading ? (
-          <ActivityIndicator size="large" color={Colors.primary} />
-        ) : (
-          <ScanVelocityChart data={filteredScanVelocity} />
-        )}
-      </ScrollView>
-    </SafeAreaView>
-  );
-}
-
-const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: Colors.background,
-  },
-  content: {
-    padding: 16,
-  },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginBottom: 16,
-  },
-  title: {
-    fontSize: 20,
-    fontWeight: '700',
-    color: Colors.text,
-  },
-  exportButton: {
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: Colors.primary,
-  },
-  exportButtonDisabled: {
-    opacity: 0.6,
-  },
-  exportButtonText: {
-    color: Colors.primary,
-    fontWeight: '600',
-  },
-});
+/* … truncated 3790 chars — edit only what you need near the top … */
