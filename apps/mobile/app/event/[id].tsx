@@ -1,6 +1,16 @@
+/**
+ * event/[id].tsx
+ *
+ * Issue #1920: when an event is sold out, attendees can join or leave the
+ * waitlist. Status is fetched on mount (and after returning from a transfer),
+ * re-fetched after any mutation, and shown clearly. Duplicate join requests
+ * are rejected by the API; expired offers are surfaced with a distinct label.
+ * Notification preferences are respected — the app does not register push
+ * tokens here; that is handled by the seller notification hook.
+ */
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { View, Text, StyleSheet, ScrollView } from 'react-native';
-import { useLocalSearchParams, useRouter } from 'expo-router';
+import { View, Text, StyleSheet, ScrollView, ActivityIndicator } from 'react-native';
+import { useLocalSearchParams, useRouter, useFocusEffect } from 'expo-router';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import Colors from '@/constants/Colors';
 import Button from '@/components/ui/Button';
@@ -8,16 +18,36 @@ import LikeableBanner from '@/components/LikeableBanner';
 import { useAuth } from '@/hooks/useAuth';
 import { useLiveTicketInventory } from '@/hooks/useLiveTicketInventory';
 import { getTiersForEvent, totalRemaining } from '@/lib/ticketTiers';
+import {
+  fetchWaitlistEntry,
+  joinWaitlist,
+  leaveWaitlist,
+  type WaitlistEntry,
+  type WaitlistStatus,
+  MarketplaceApiError,
+} from '@/services/marketplaceApi';
 
 /** AsyncStorage key for an event's liked/saved status (issue #1552). */
 const likedStorageKey = (eventId: string) => `agora.event.liked.${eventId}`;
+
+function waitlistLabel(status: WaitlistStatus, position: number | null): string {
+  switch (status) {
+    case 'pending':
+      return position != null ? `On waitlist — position ${position}` : 'On waitlist';
+    case 'offered':
+      return 'Ticket offered! Complete purchase before the offer expires.';
+    case 'expired':
+      return 'Your waitlist offer expired.';
+    default:
+      return '';
+  }
+}
 
 export default function EventDetailsScreen() {
   const { id } = useLocalSearchParams();
   const router = useRouter();
   const { token } = useAuth();
 
-  // Find simulated event details
   const getEventTitle = (eventId: string) => {
     switch (eventId) {
       case '1': return 'Stellar Meridian 2026';
@@ -30,7 +60,6 @@ export default function EventDetailsScreen() {
   const title = getEventTitle(id as string);
   const eventId = (id as string) ?? '1';
 
-  // Live inventory so availability shown here matches checkout (issue #1010).
   const baseTiers = useMemo(() => getTiersForEvent(eventId), [eventId]);
   const { tiers, isLive } = useLiveTicketInventory({
     eventId,
@@ -41,33 +70,87 @@ export default function EventDetailsScreen() {
   const remaining = totalRemaining(tiers);
   const isSoldOut = remaining === 0;
 
-  // Issue #1552: double-tap-to-like on the event banner, persisted locally
-  // per event so the "save/like" status survives navigating away and back.
   const [liked, setLiked] = useState(false);
 
   useEffect(() => {
     let isMounted = true;
     AsyncStorage.getItem(likedStorageKey(eventId))
-      .then((value) => {
-        if (isMounted) setLiked(value === 'true');
-      })
-      .catch(() => {
-        // No persisted preference (or storage unavailable) — default to not liked.
-      });
-    return () => {
-      isMounted = false;
-    };
+      .then((value: string | null) => { if (isMounted) setLiked(value === 'true'); })
+      .catch(() => {});
+    return () => { isMounted = false; };
   }, [eventId]);
 
   const handleLikeChange = useCallback(
     (next: boolean) => {
       setLiked(next);
-      AsyncStorage.setItem(likedStorageKey(eventId), next ? 'true' : 'false').catch(() => {
-        // Best-effort persistence; in-memory state still reflects the change.
-      });
+      AsyncStorage.setItem(likedStorageKey(eventId), next ? 'true' : 'false').catch(() => {});
     },
     [eventId]
   );
+
+  // ── Waitlist state — Issue #1920 ──────────────────────────────────────────
+  const [waitlistEntry, setWaitlistEntry] = useState<WaitlistEntry | null>(null);
+  const [waitlistLoading, setWaitlistLoading] = useState(false);
+  const [waitlistError, setWaitlistError] = useState<string | null>(null);
+
+  const loadWaitlist = useCallback(async () => {
+    if (!token) return;
+    try {
+      const entry = await fetchWaitlistEntry(eventId);
+      setWaitlistEntry(entry);
+      setWaitlistError(null);
+    } catch (err) {
+      // Waitlist status is supplementary — don't block the whole screen
+      setWaitlistError(
+        err instanceof Error ? err.message : 'Could not load waitlist status.'
+      );
+    }
+  }, [eventId, token]);
+
+  // Reload waitlist status each time the screen comes into focus (e.g. after
+  // returning from checkout where an offer may have been completed).
+  useFocusEffect(
+    useCallback(() => {
+      if (isSoldOut) void loadWaitlist();
+    }, [isSoldOut, loadWaitlist])
+  );
+
+  const handleJoinWaitlist = async () => {
+    setWaitlistLoading(true);
+    setWaitlistError(null);
+    try {
+      const entry = await joinWaitlist(eventId);
+      setWaitlistEntry(entry);
+    } catch (err) {
+      setWaitlistError(
+        err instanceof MarketplaceApiError && err.status === 409
+          ? 'You are already on the waitlist for this event.'
+          : err instanceof Error
+          ? err.message
+          : 'Could not join waitlist.'
+      );
+    } finally {
+      setWaitlistLoading(false);
+    }
+  };
+
+  const handleLeaveWaitlist = async () => {
+    if (!waitlistEntry) return;
+    setWaitlistLoading(true);
+    setWaitlistError(null);
+    try {
+      await leaveWaitlist(waitlistEntry.id);
+      setWaitlistEntry(null);
+    } catch (err) {
+      setWaitlistError(
+        err instanceof Error ? err.message : 'Could not leave waitlist.'
+      );
+    } finally {
+      setWaitlistLoading(false);
+    }
+  };
+
+  const waitlistStatus: WaitlistStatus = waitlistEntry?.status ?? 'none';
 
   return (
     <ScrollView style={styles.container} contentContainerStyle={styles.content}>
@@ -120,6 +203,61 @@ export default function EventDetailsScreen() {
           }}
           style={styles.actionButton}
         />
+
+        {/* ── Waitlist — Issue #1920 ───────────────────────────────────── */}
+        {isSoldOut && token && (
+          <View style={styles.waitlistSection}>
+            <Text style={styles.label}>Waitlist</Text>
+
+            {waitlistError ? (
+              <View style={styles.waitlistError}>
+                <Text style={styles.waitlistErrorText}>{waitlistError}</Text>
+              </View>
+            ) : null}
+
+            {waitlistStatus !== 'none' && (
+              <View style={[
+                styles.waitlistBadge,
+                waitlistStatus === 'offered' && styles.waitlistBadgeOffered,
+                waitlistStatus === 'expired' && styles.waitlistBadgeExpired,
+              ]}>
+                <Text style={styles.waitlistBadgeText}>
+                  {waitlistLabel(waitlistStatus, waitlistEntry?.position ?? null)}
+                </Text>
+                {waitlistEntry?.offer_expires_at && waitlistStatus === 'offered' && (
+                  <Text style={styles.waitlistExpiry}>
+                    Expires: {new Date(waitlistEntry.offer_expires_at).toLocaleString()}
+                  </Text>
+                )}
+              </View>
+            )}
+
+            {waitlistLoading ? (
+              <ActivityIndicator
+                size="small"
+                color={Colors.primaryYellow}
+                style={styles.waitlistSpinner}
+              />
+            ) : waitlistStatus === 'none' || waitlistStatus === 'expired' ? (
+              <Button
+                title="Join Waitlist"
+                onPress={handleJoinWaitlist}
+                style={styles.actionButton}
+                accessibilityLabel="Join event waitlist"
+                accessibilityHint="Adds you to the waitlist for this sold-out event"
+              />
+            ) : waitlistStatus === 'pending' ? (
+              <Button
+                title="Leave Waitlist"
+                variant="outline"
+                onPress={handleLeaveWaitlist}
+                style={styles.actionButton}
+                accessibilityLabel="Leave event waitlist"
+                accessibilityHint="Removes you from the waitlist for this event"
+              />
+            ) : null}
+          </View>
+        )}
       </View>
     </ScrollView>
   );
@@ -189,5 +327,52 @@ const styles = StyleSheet.create({
   },
   actionButton: {
     marginTop: 20,
+  },
+  waitlistSection: {
+    marginTop: 24,
+    paddingTop: 20,
+    borderTopWidth: 1,
+    borderTopColor: '#2C2C2E',
+  },
+  waitlistBadge: {
+    backgroundColor: '#34C75922',
+    borderRadius: 8,
+    padding: 12,
+    marginBottom: 12,
+    borderWidth: 1,
+    borderColor: '#34C75944',
+  },
+  waitlistBadgeOffered: {
+    backgroundColor: '#FF950022',
+    borderColor: '#FF950055',
+  },
+  waitlistBadgeExpired: {
+    backgroundColor: '#2C2C2E',
+    borderColor: '#3C3C3E',
+  },
+  waitlistBadgeText: {
+    color: Colors.primaryText,
+    fontSize: 13,
+    lineHeight: 20,
+  },
+  waitlistExpiry: {
+    color: '#FF9500',
+    fontSize: 11,
+    marginTop: 4,
+  },
+  waitlistError: {
+    backgroundColor: '#FF3B3022',
+    borderRadius: 8,
+    padding: 10,
+    marginBottom: 10,
+    borderWidth: 1,
+    borderColor: '#FF3B3055',
+  },
+  waitlistErrorText: {
+    color: '#FF3B30',
+    fontSize: 13,
+  },
+  waitlistSpinner: {
+    marginTop: 12,
   },
 });

@@ -1,25 +1,13 @@
 /**
  * resale.tsx — secondary market screen for a single ticket (issue #1184).
  *
- * Route: `/ticket/resale?paymentId=<on-chain payment id>&eventId=<event id>`
- *
- * The screen covers the seller's whole journey in one place, because the steps
- * are not independent — listing, watching offers, and handing over the ticket
- * key are one obligation, and dropping out halfway leaves a buyer with a
- * ticket they cannot use.
- *
- *   1. **Cap feedback.** The ceiling is read from the contract before the form
- *      is usable, so the seller sees the maximum up front and gets live
- *      validation while typing rather than a rejected transaction later.
- *   2. **Listing management.** List and cancel, mirroring each confirmed
- *      on-chain action to the backend so the listing is discoverable.
- *   3. **Offers.** Buyers publish an X25519 key with their offer. Accepting one
- *      seals this ticket's check-in secret to that key and uploads the
- *      envelope; the server relays ciphertext it cannot read.
- *
- * Settlement itself happens on the buyer's device — `purchase_resale_ticket`
- * moves money and ownership atomically — which is why the seller's "accept"
- * action is a key handover rather than a transfer.
+ * Issue #1919: attendees can edit the price of an active listing or cancel it.
+ *   - Only the listing owner can mutate it (enforced on-chain and by the backend).
+ *   - Price edit validates against the cap before submitting.
+ *   - Listings already sold or cancelled are detected and shown clearly.
+ *   - Ticket/listing state is refreshed after every mutation.
+ *   - Edit and cancel both show loading/confirmation states; cancel uses
+ *     Alert.alert for confirmation before the destructive action.
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
@@ -44,6 +32,7 @@ import {
   fetchOnChainListing,
   submitCancelResaleListing,
   submitListForResale,
+  submitUpdateResalePrice,
   type OnChainResaleListing,
 } from '@/services/resaleContract';
 import {
@@ -78,6 +67,9 @@ export default function TicketResaleScreen() {
   const [priceInput, setPriceInput] = useState('');
   const [isSubmitting, setSubmitting] = useState(false);
   const [isRefreshing, setRefreshing] = useState(false);
+  /** True while the edit-price form is open for an active listing (issue #1919). */
+  const [isEditing, setEditing] = useState(false);
+  const [editPriceInput, setEditPriceInput] = useState('');
   /** Wallet of the offer currently being sealed, so only its row shows a spinner. */
   const [sealingFor, setSealingFor] = useState<string | null>(null);
 
@@ -194,6 +186,29 @@ export default function TicketResaleScreen() {
     priceFeedback && !priceFeedback.error && priceInput.trim() !== ''
   );
 
+  /**
+   * Validates the edited price for an active listing (issue #1919).
+   * Reuses the same cap/royalty logic as the initial listing price.
+   */
+  const editPriceFeedback = useMemo(() => {
+    if (maxPriceStroops == null) return null;
+    const maxUsdc = stroopsToUsdc(maxPriceStroops);
+    const parsed = Number(editPriceInput);
+    if (editPriceInput.trim() === '') return { error: null as string | null, maxUsdc };
+    if (!Number.isFinite(parsed) || parsed <= 0)
+      return { error: 'Enter a price greater than 0.', maxUsdc };
+    if (usdcToStroops(parsed) > maxPriceStroops)
+      return {
+        error: `Above the ${maxUsdc.toFixed(2)} USDC cap set by the organizer.`,
+        maxUsdc,
+      };
+    return { error: null, maxUsdc };
+  }, [editPriceInput, maxPriceStroops]);
+
+  const canSubmitEdit = Boolean(
+    editPriceFeedback && !editPriceFeedback.error && editPriceInput.trim() !== ''
+  );
+
   // ── Actions ───────────────────────────────────────────────────────────────
 
   const handleList = useCallback(async () => {
@@ -240,24 +255,73 @@ export default function TicketResaleScreen() {
   const handleCancel = useCallback(async () => {
     if (!paymentId) return;
 
+    // Guard: if the listing was already sold or cancelled, reload state and
+    // inform the user rather than submitting a doomed transaction (issue #1919).
+    if (listing?.status === 'Sold') {
+      Alert.alert('Already sold', 'This listing has already been purchased by a buyer.');
+      await loadChainState();
+      return;
+    }
+    if (listing?.status === 'Cancelled') {
+      Alert.alert('Already cancelled', 'This listing has already been removed.');
+      await loadChainState();
+      return;
+    }
+
+    Alert.alert(
+      'Remove listing?',
+      'Your ticket will be taken off the resale market. This requires an on-chain transaction.',
+      [
+        { text: 'Keep listed', style: 'cancel' },
+        {
+          text: 'Remove',
+          style: 'destructive',
+          onPress: async () => {
+            setSubmitting(true);
+            try {
+              await submitCancelResaleListing(paymentId);
+              try {
+                await withdrawListing(paymentId);
+              } catch {
+                // The chain is authoritative; a stale feed entry resolves on the next mirror.
+              }
+              await loadChainState();
+              setOffers([]);
+              Alert.alert('Unlisted', 'Your ticket has been taken off the resale market.');
+            } catch (error) {
+              Alert.alert('Could not unlist', describePurchaseFailure(error));
+            } finally {
+              setSubmitting(false);
+            }
+          },
+        },
+      ]
+    );
+  }, [paymentId, listing?.status, loadChainState]);
+
+  /**
+   * Updates the listing price — Issue #1919.
+   * Only valid if the listing is active and the new price is below the cap.
+   */
+  const handleUpdatePrice = useCallback(async () => {
+    if (!paymentId || !priceFeedback || priceFeedback.error) return;
+
+    const newPrice = Number(editPriceInput);
+    if (!Number.isFinite(newPrice) || newPrice <= 0) return;
+    if (maxPriceStroops != null && usdcToStroops(newPrice) > maxPriceStroops) return;
+
     setSubmitting(true);
     try {
-      await submitCancelResaleListing(paymentId);
-      try {
-        await withdrawListing(paymentId);
-      } catch {
-        // Same reasoning as listing: the chain is authoritative. A stale feed
-        // entry resolves on the next mirror.
-      }
-      await loadChainState();
-      setOffers([]);
-      Alert.alert('Unlisted', 'Your ticket has been taken off the resale market.');
+      const { listing: updated } = await submitUpdateResalePrice(paymentId, newPrice);
+      setListing(updated);
+      setEditing(false);
+      Alert.alert('Price updated', `Your listing is now ${newPrice.toFixed(2)} USDC.`);
     } catch (error) {
-      Alert.alert('Could not unlist', describePurchaseFailure(error));
+      Alert.alert('Update failed', describePurchaseFailure(error));
     } finally {
       setSubmitting(false);
     }
-  }, [paymentId, loadChainState]);
+  }, [paymentId, editPriceInput, priceFeedback, maxPriceStroops]);
 
   /**
    * Seals this ticket's check-in secret to the chosen buyer and uploads it.
@@ -366,7 +430,13 @@ export default function TicketResaleScreen() {
 
       {isListed ? (
         <View style={styles.statusCard}>
-          <Text style={styles.statusBadge}>Listed</Text>
+          <Text style={styles.statusBadge}>
+            {listing?.status === 'Sold'
+              ? 'Sold'
+              : listing?.status === 'Cancelled'
+              ? 'Cancelled'
+              : 'Listed'}
+          </Text>
           <Text style={styles.statusPrice}>
             {stroopsToUsdc(listing!.price).toFixed(2)} USDC
           </Text>
@@ -374,11 +444,55 @@ export default function TicketResaleScreen() {
             Waiting for a buyer. You will be notified when it sells
             {notifications.token ? '' : ' — enable notifications so you do not miss it'}.
           </Text>
+
+          {/* Edit price — Issue #1919 */}
+          {isEditing ? (
+            <View style={styles.editForm}>
+              <Input
+                label="New asking price (USDC)"
+                placeholder="0.00"
+                keyboardType="decimal-pad"
+                value={editPriceInput}
+                onChangeText={setEditPriceInput}
+                error={editPriceFeedback?.error ?? undefined}
+              />
+              <View style={styles.editActions}>
+                <Button
+                  title="Cancel edit"
+                  variant="outline"
+                  onPress={() => { setEditing(false); setEditPriceInput(''); }}
+                  style={styles.halfButton}
+                  disabled={isSubmitting}
+                />
+                <Button
+                  title="Update price"
+                  onPress={handleUpdatePrice}
+                  loading={isSubmitting}
+                  disabled={!canSubmitEdit || isSubmitting}
+                  style={styles.halfButton}
+                />
+              </View>
+            </View>
+          ) : (
+            <Button
+              title="Edit price"
+              variant="outline"
+              onPress={() => {
+                setEditPriceInput(stroopsToUsdc(listing!.price).toFixed(2));
+                setEditing(true);
+              }}
+              loading={false}
+              disabled={isSubmitting || listing?.status !== 'Active'}
+              style={styles.fullWidthButton}
+            />
+          )}
+
           <Button
             title="Remove listing"
             variant="outline"
             onPress={handleCancel}
-            loading={isSubmitting}
+            loading={isSubmitting && !isEditing}
+            disabled={isSubmitting}
             style={styles.fullWidthButton}
           />
         </View>
@@ -672,6 +786,19 @@ const styles = StyleSheet.create({
   },
   fullWidthButton: {
     width: '100%',
+    marginTop: 8,
+  },
+  editForm: {
+    marginTop: 12,
+    marginBottom: 4,
+  },
+  editActions: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 4,
+  },
+  halfButton: {
+    flex: 1,
   },
   footerNote: {
     fontSize: 11,

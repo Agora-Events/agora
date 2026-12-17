@@ -300,3 +300,60 @@ export function registerPushToken(
     body: { token, platform },
   });
 }
+
+// ── Waitlist — Issue #1920 ───────────────────────────────────────────────────
+
+export type WaitlistStatus = 'none' | 'pending' | 'offered' | 'expired';
+
+export interface WaitlistEntry {
+  id: string;
+  event_id: string;
+  tier_id: string | null;
+  status: WaitlistStatus;
+  position: number | null;
+  offer_expires_at: string | null;
+  created_at: string;
+}
+
+/**
+ * Fetches the authenticated attendee's waitlist position for an event/tier.
+ * Returns `null` if no entry exists (the attendee is not on the waitlist).
+ * Does not throw on 404 — a missing entry is not an error.
+ */
+export async function fetchWaitlistEntry(
+  eventId: string,
+  tierId?: string | null
+): Promise<WaitlistEntry | null> {
+  const params = new URLSearchParams({ event_id: eventId });
+  if (tierId) params.set('tier_id', tierId);
+  try {
+    return await request<WaitlistEntry>(`/waitlist?${params.toString()}`);
+  } catch (err) {
+    if (err instanceof MarketplaceApiError && err.isNotFound) return null;
+    throw err;
+  }
+}
+
+/**
+ * Joins the waitlist for an event or a specific ticket tier.
+ * The backend must reject duplicate requests (idempotent join).
+ */
+export function joinWaitlist(
+  eventId: string,
+  tierId?: string | null
+): Promise<WaitlistEntry> {
+  return request<WaitlistEntry>('/waitlist', {
+    method: 'POST',
+    body: { event_id: eventId, tier_id: tierId ?? null },
+  });
+}
+
+/**
+ * Withdraws the authenticated attendee from the waitlist.
+ * The backend should treat withdrawal of an already-removed entry as a no-op.
+ */
+export function leaveWaitlist(waitlistEntryId: string): Promise<void> {
+  return request<void>(`/waitlist/${encodeURIComponent(waitlistEntryId)}`, {
+    method: 'DELETE',
+  });
+}
