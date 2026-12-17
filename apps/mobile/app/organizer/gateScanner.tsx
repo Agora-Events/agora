@@ -6,14 +6,9 @@
  * so it survives an offline gate, and gives the organizer immediate
  * haptic + audio feedback on approve/deny.
  *
- * Also supports a manual lookup fallback (keyed by order/ticket reference)
- * for damaged or unreadable QR codes. Manual lookups are always verified
- * against the organizer API before admission.
- *
- * A per-event scan history is kept on-device so gate staff can review recent
- * check-ins after the transient result disappears. Entries are explicitly
- * tagged as server-confirmed or locally queued so a queued scan is never
- * presented as a confirmed admission.
+ * Also provides an event-scoped attendee roster search for gate staff when
+ * a QR/NFC scan cannot be completed. Lookup is strictly read-only: opening a
+ * result never marks attendance.
  */
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
@@ -38,33 +33,20 @@ import { organizerApi } from '@/services/organizerApi';
 /** How long the last scan result stays on screen before we re-arm the reader. */
 const RESULT_DISPLAY_MS = 1500;
 
-/** Maximum number of recent scans retained per event on-device. */
-const MAX_HISTORY_ENTRIES = 50;
+/** Base URL for the organizer API. Overridable via env for staging builds. */
+const API_BASE_URL = process.env.EXPO_PUBLIC_API_URL ?? 'https://api.example.com';
 
 type ScanState = 'idle' | 'waiting' | 'approved' | 'denied';
 
-/** Distinct outcomes surfaced to the organizer for manual lookups. */
-type LookupOutcome = 'approved' | 'duplicate' | 'invalid' | 'already-used' | 'error';
+/** Minimum attendee fields returned by the roster search endpoint. */
+interface RosterSearchResult {
+  attendeeId: string;
+  displayName: string;
+  ticketType?: string;
+  checkedIn: boolean;
+}
 
-/** Server-verified attendee context shown after a successful scan. */
-type VerifiedAttendee = {
-  attendeeName?: string | null;
-  ticketTier?: string | null;
-};
-
-/**
- * A single scan history entry. Deliberately stores only the minimal fields
- * needed for gate review (reference, result, time, confirmation source) and
- * never persists attendee PII.
- */
-type ScanHistoryEntry = {
-  id: string;
-  reference: string;
-  result: CheckInResult;
-  /** True only when the server explicitly confirmed this scan. */
-  confirmed: boolean;
-  scannedAt: number;
-};
+type RosterSearchState = 'idle' | 'loading' | 'success' | 'empty' | 'error';
 
 /** Stand-in for real signature/expiry validation against the event roster. */
 function validateTicketToken(token: NfcTicketToken): boolean {
@@ -115,6 +97,12 @@ export default function GateScannerScreen() {
     },
     [],
   );
+
+  // Roster search state — kept separate from scan/check-in state.
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchState, setSearchState] = useState<RosterSearchState>('idle');
+  const [searchResults, setSearchResults] = useState<RosterSearchResult[]>([]);
+  const [searchError, setSearchError] = useState<string | null>(null);
 
   // Each organizer device gets a stable-for-session scanner id for gossip attribution.
   useEffect(() => {
@@ -241,75 +229,122 @@ export default function GateScannerScreen() {
     }
   }, [appendHistory, manualRef, playFeedback, resolvedEventId, resolvedGateId]);
 
+  /**
+   * Event-scoped, read-only roster lookup. Authorization is enforced
+   * server-side; the client only sends the event id and query. Results are
+   * held in memory only and never persisted to logs or storage.
+   */
+  const handleRosterSearch = useCallback(async () => {
+    const query = searchQuery.trim();
+    if (!query || !eventId) {
+      setSearchState('idle');
+      setSearchResults([]);
+      return;
+    }
+
+    setSearchState('loading');
+    setSearchError(null);
+    try {
+      const response = await fetch(
+        `${API_BASE_URL}/organizer/events/${encodeURIComponent(eventId)}/roster/search?q=${encodeURIComponent(query)}`,
+        { method: 'GET', headers: { Accept: 'application/json' } },
+      );
+
+      if (response.status === 401 || response.status === 403) {
+        setSearchError('You are not authorized to search this event roster.');
+        setSearchState('error');
+        setSearchResults([]);
+        return;
+      }
+      if (!response.ok) {
+        setSearchError('Roster search failed. Please try again.');
+        setSearchState('error');
+        setSearchResults([]);
+        return;
+      }
+
+      const data = (await response.json()) as { results?: RosterSearchResult[] };
+      const results = Array.isArray(data.results) ? data.results : [];
+      setSearchResults(results);
+      setSearchState(results.length > 0 ? 'success' : 'empty');
+    } catch (e) {
+      console.warn('Roster search request failed', e);
+      setSearchError('Roster search failed. Please try again.');
+      setSearchState('error');
+      setSearchResults([]);
+    }
+  }, [eventId, searchQuery]);
+
   const pendingCount = meshRef.current?.pendingCount ?? 0;
 
   return (
     <SafeAreaView style={styles.container}>
-      <Text style={styles.title}>Gate {resolvedGateId}</Text>
-      <Text style={styles.subtitle}>{pendingCount} check-ins queued for mesh sync</Text>
+      <ScrollView contentContainerStyle={styles.scrollContent} keyboardShouldPersistTaps="handled">
+        <Text style={styles.title}>Gate {resolvedGateId}</Text>
+        <Text style={styles.subtitle}>{pendingCount} check-ins queued for mesh sync</Text>
 
-      <View style={[styles.statusCircle, statusStyles[state]]}>
-        {state === 'waiting' ? (
-          <ActivityIndicator color={Colors.primaryText} size="large" />
-        ) : (
-          <Text style={styles.statusText}>{statusLabel(state)}</Text>
-        )}
-      </View>
-
-      {lastTicketId && <Text style={styles.ticketId}>Last: {lastTicketId}</Text>}
-
-      {state === 'approved' && verifiedAttendee && (
-        <View style={styles.attendeeCard}>
-          {verifiedAttendee.attendeeName && (
-            <Text style={styles.attendeeName}>{verifiedAttendee.attendeeName}</Text>
-          )}
-          {verifiedAttendee.ticketTier && (
-            <Text style={styles.attendeeTier}>{verifiedAttendee.ticketTier}</Text>
+        <View style={[styles.statusCircle, statusStyles[state]]}>
+          {state === 'waiting' ? (
+            <ActivityIndicator color={Colors.primaryText} size="large" />
+          ) : (
+            <Text style={styles.statusText}>{statusLabel(state)}</Text>
           )}
         </View>
-      )}
 
-      <View style={styles.historySection}>
-        <Text style={styles.historyTitle}>Recent scans</Text>
-        {history.length === 0 ? (
-          <Text style={styles.historyEmpty}>
-            No scans yet for this event. Confirmed and queued scans will appear here.
+        {lastTicketId && <Text style={styles.ticketId}>Last: {lastTicketId}</Text>}
+
+        <Button title="Tap to Scan" onPress={handleScan} disabled={state === 'waiting'} />
+
+        <View style={styles.rosterSection}>
+          <Text style={styles.rosterTitle}>Attendee Lookup</Text>
+          <Text style={styles.rosterHint}>
+            Search the roster when a scan cannot be completed. Lookup does not check anyone in.
           </Text>
-        ) : (
-          <ScrollView style={styles.historyList}>
-            {history.map((entry) => (
-              <View key={entry.id} style={styles.historyRow}>
-                <View style={styles.historyRowMain}>
-                  <Text style={styles.historyRef}>{entry.reference}</Text>
-                  <Text style={styles.historyTime}>{formatScanTime(entry.scannedAt)}</Text>
-                </View>
-                <View style={styles.historyRowMeta}>
-                  <Text
-                    style={[
-                      styles.historyResult,
-                      entry.result === 'approved'
-                        ? styles.historyResultApproved
-                        : styles.historyResultDenied,
-                    ]}
-                  >
-                    {entry.result === 'approved' ? 'Approved' : 'Denied'}
-                  </Text>
-                  <Text
-                    style={[
-                      styles.historySource,
-                      entry.confirmed
-                        ? styles.historySourceConfirmed
-                        : styles.historySourceQueued,
-                    ]}
-                  >
-                    {entry.confirmed ? 'Server confirmed' : 'Queued (not confirmed)'}
-                  </Text>
-                </View>
+
+          <TextInput
+            style={styles.searchInput}
+            placeholder="Search by name or ticket"
+            placeholderTextColor={Colors.secondaryText}
+            value={searchQuery}
+            onChangeText={setSearchQuery}
+            autoCapitalize="none"
+            autoCorrect={false}
+            returnKeyType="search"
+            onSubmitEditing={handleRosterSearch}
+          />
+          <Button
+            title="Search Roster"
+            onPress={handleRosterSearch}
+            disabled={searchState === 'loading' || !searchQuery.trim() || !eventId}
+          />
+
+          {searchState === 'loading' && (
+            <View style={styles.searchStatusRow}>
+              <ActivityIndicator color={Colors.primaryText} />
+              <Text style={styles.searchStatusText}>Searching roster…</Text>
+            </View>
+          )}
+
+          {searchState === 'error' && (
+            <Text style={styles.searchErrorText}>{searchError ?? 'Roster search failed.'}</Text>
+          )}
+
+          {searchState === 'empty' && (
+            <Text style={styles.searchStatusText}>No attendees matched your search.</Text>
+          )}
+
+          {searchState === 'success' &&
+            searchResults.map((attendee) => (
+              <View key={attendee.attendeeId} style={styles.resultRow}>
+                <Text style={styles.resultName}>{attendee.displayName}</Text>
+                <Text style={styles.resultMeta}>
+                  {attendee.ticketType ? `${attendee.ticketType} · ` : ''}
+                  {attendee.checkedIn ? 'Checked in' : 'Not checked in'}
+                </Text>
               </View>
             ))}
-          </ScrollView>
-        )}
-      </View>
+        </View>
+      </ScrollView>
     </SafeAreaView>
   );
 }
@@ -337,18 +372,12 @@ const statusStyles = StyleSheet.create({
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    padding: 16,
-    backgroundColor: Colors.background,
+    backgroundColor: Colors.darkBackground,
   },
-  title: {
-    fontSize: 22,
-    fontWeight: '700',
-    color: Colors.primaryText,
-  },
-  subtitle: {
-    fontSize: 14,
-    color: Colors.secondaryText,
-    marginBottom: 16,
+  scrollContent: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 24,
   },
   statusCircle: {
     alignSelf: 'center',
@@ -444,4 +473,41 @@ const styles = StyleSheet.create({
   historySourceQueued: {
     color: Colors.secondaryText,
   },
+  statusText: { color: Colors.primaryText, fontSize: 24, fontWeight: '800' },
+  ticketId: { color: Colors.secondaryText, marginBottom: 16 },
+  rosterSection: {
+    width: '100%',
+    marginTop: 32,
+    paddingTop: 24,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: '#3A3A3C',
+  },
+  rosterTitle: { color: Colors.primaryText, fontSize: 18, fontWeight: '700' },
+  rosterHint: { color: Colors.secondaryText, fontSize: 12, marginTop: 4, marginBottom: 12 },
+  searchInput: {
+    backgroundColor: '#2C2C2E',
+    color: Colors.primaryText,
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    marginBottom: 12,
+  },
+  searchStatusRow: { flexDirection: 'row', alignItems: 'center', marginTop: 12 },
+  searchStatusText: { color: Colors.secondaryText, fontSize: 13, marginTop: 12 },
+  searchErrorText: { color: Colors.accentRed, fontSize: 13, marginTop: 12 },
+  resultRow: {
+    width: '100%',
+    paddingVertical: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: '#3A3A3C',
+  },
+  resultName: { color: Colors.primaryText, fontSize: 15, fontWeight: '600' },
+  resultMeta: { color: Colors.secondaryText, fontSize: 12, marginTop: 2 },
+});
+
+const statusStyles = StyleSheet.create({
+  idle: { backgroundColor: '#2C2C2E' },
+  waiting: { backgroundColor: '#2C2C2E' },
+  approved: { backgroundColor: '#34C759' },
+  denied: { backgroundColor: Colors.accentRed },
 });

@@ -1,50 +1,18 @@
-# Welcome to your Expo app 👋
+# Mobile App
 
-This is an [Expo](https://expo.dev) project created with [`create-expo-app`](https://www.npmjs.com/package/create-expo-app).
+Expo / React Native client for the organizer and attendee experience.
 
-## Get started
+## Organizer dashboard metrics
 
-1. Install dependencies
+The organizer dashboard (`app/organizer/dashboard.tsx`) displays live scan velocity and gate metrics for the currently selected event.
 
-   ```bash
-   npm install
-   ```
+### Time window filtering
 
-2. Start the app
+Organizers can select a time window (e.g. last 15 minutes, last hour, full event) for the scan velocity chart and gate metrics. The active range is labeled in the UI next to the metrics.
 
-   ```bash
-    npx expo start
-   ```
+**Filtering is client-side.** The dashboard fetches the event's scan/gate data via `lib/organizerApi.ts` and filters it locally by timestamp against the selected window. No backend query parameter is required for this feature; if the dataset grows large enough that client-side filtering becomes a performance concern, a `from`/`to` query parameter can be added to the organizer metrics endpoint later without changing the UI contract.
 
-In the output, you'll find options to open the app in a
+### Behavior notes
 
-- [development build](https://docs.expo.dev/develop/development-builds/introduction/)
-- [Android emulator](https://docs.expo.dev/workflow/android-studio-emulator/)
-- [iOS simulator](https://docs.expo.dev/workflow/ios-simulator/)
-- [Expo Go](https://expo.dev/go), a limited sandbox for trying out app development with Expo
-
-You can start developing by editing the files inside the **app** directory. This project uses [file-based routing](https://docs.expo.dev/router/introduction).
-
-## Get a fresh project
-
-When you're ready, run:
-
-```bash
-npm run reset-project
-```
-
-This command will move the starter code to the **app-example** directory and create a blank **app** directory where you can start developing.
-
-## Learn more
-
-To learn more about developing your project with Expo, look at the following resources:
-
-- [Expo documentation](https://docs.expo.dev/): Learn fundamentals, or go into advanced topics with our [guides](https://docs.expo.dev/guides).
-- [Learn Expo tutorial](https://docs.expo.dev/tutorial/introduction/): Follow a step-by-step tutorial where you'll create a project that runs on Android, iOS, and the web.
-
-## Join the community
-
-Join our community of developers creating universal apps.
-
-- [Expo on GitHub](https://github.com/expo/expo): View our open source platform and contribute.
-- [Discord community](https://chat.expo.dev): Chat with Expo users and ask questions.
+- Switching events clears the previous event's metrics before the new event's data loads, so data from a previously selected event is never mixed into the current view.
+- If the selected window contains no scans or gate activity, the metrics show an explicit empty state instead of stale or zero-filled values.
