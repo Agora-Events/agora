@@ -11,6 +11,7 @@ import { useAuth } from '@/hooks/useAuth';
 import { useTicketCheckout } from '@/hooks/useTicketCheckout';
 import { useLiveTicketInventory } from '@/hooks/useLiveTicketInventory';
 import { getTiersForEvent } from '@/lib/ticketTiers';
+import { clearCheckoutDraft, loadCheckoutDraft, saveCheckoutDraft } from '@/services/checkoutDraft';
 
 const MAX_TICKETS_PER_ORDER = 10;
 
@@ -42,15 +43,26 @@ export default function CheckoutScreen() {
   });
 
   const firstAvailableTier = baseTiers.find((t) => t.remaining !== 0) ?? baseTiers[0];
+  const accountId =
+    user?.walletAddress && user.walletAddress !== 'GDAGORA...'
+      ? user.walletAddress
+      : user?.email || null;
+  const draftKey = accountId ? `${eventId}:${accountId}` : null;
 
   const [selectedTierId, setSelectedTierId] = useState<string>(firstAvailableTier?.id ?? '');
   const [quantity, setQuantity] = useState(1);
+  const [draftLoadedKey, setDraftLoadedKey] = useState<string | null>(null);
+  const [draftMessage, setDraftMessage] = useState<string | null>(null);
+  const [hasDraft, setHasDraft] = useState(false);
+  const [shouldPersistDraft, setShouldPersistDraft] = useState(false);
+  const isDraftReady = !draftKey || draftLoadedKey === draftKey;
 
   const selectedTier = tiers.find((t) => t.id === selectedTierId) ?? null;
   const isSelectedSoldOut = selectedTier?.remaining === 0;
-  const maxQuantity = selectedTier?.remaining != null
-    ? Math.max(1, Math.min(MAX_TICKETS_PER_ORDER, selectedTier.remaining))
-    : MAX_TICKETS_PER_ORDER;
+  const maxQuantity =
+    selectedTier?.remaining != null
+      ? Math.max(1, Math.min(MAX_TICKETS_PER_ORDER, selectedTier.remaining))
+      : MAX_TICKETS_PER_ORDER;
 
   // A tier can sell out while the user is choosing a quantity; clamp rather
   // than letting them submit an order larger than what is left.
@@ -58,11 +70,121 @@ export default function CheckoutScreen() {
     setQuantity((current) => Math.min(current, maxQuantity));
   }, [maxQuantity]);
 
+  React.useEffect(() => {
+    if (draftKey && draftLoadedKey === draftKey) return;
+
+    let isCurrent = true;
+    setSelectedTierId(firstAvailableTier?.id ?? '');
+    setQuantity(1);
+    setDraftMessage(null);
+    setHasDraft(false);
+    setShouldPersistDraft(false);
+
+    if (!accountId) {
+      setDraftLoadedKey(null);
+      return () => {
+        isCurrent = false;
+      };
+    }
+
+    void loadCheckoutDraft(eventId, accountId)
+      .then(async (draft) => {
+        if (!isCurrent) return;
+        if (!draft) {
+          setDraftLoadedKey(draftKey);
+          return;
+        }
+
+        const savedTier = tiers.find((tier) => tier.id === draft.tierId);
+        if (!savedTier || savedTier.remaining === 0) {
+          await clearCheckoutDraft(eventId, accountId);
+          if (!isCurrent) return;
+          setDraftMessage('Your saved selection is no longer available and was cleared.');
+          setDraftLoadedKey(draftKey);
+          return;
+        }
+
+        const restoredQuantity = Math.min(draft.quantity, maxQuantityForTier(savedTier));
+        setSelectedTierId(savedTier.id);
+        setQuantity(restoredQuantity);
+        setHasDraft(true);
+        setShouldPersistDraft(true);
+        setDraftLoadedKey(draftKey);
+        if (restoredQuantity !== draft.quantity) {
+          setDraftMessage('Your saved quantity was updated to match current ticket availability.');
+        }
+      })
+      .catch((error: unknown) => {
+        if (!isCurrent) return;
+        setDraftMessage(
+          error instanceof Error
+            ? `Saved selection could not be restored: ${error.message}`
+            : 'Saved selection could not be restored.'
+        );
+        setDraftLoadedKey(draftKey);
+      });
+
+    return () => {
+      isCurrent = false;
+    };
+  }, [accountId, draftKey, draftLoadedKey, eventId, firstAvailableTier?.id, maxQuantity, tiers]);
+
+  React.useEffect(() => {
+    if (
+      !accountId ||
+      !draftKey ||
+      draftLoadedKey !== draftKey ||
+      !shouldPersistDraft ||
+      !selectedTier
+    ) {
+      return;
+    }
+
+    let isCurrent = true;
+    void saveCheckoutDraft(accountId, {
+      eventId,
+      tierId: selectedTier.id,
+      quantity,
+    }).catch((error: unknown) => {
+      if (isCurrent) {
+        setDraftMessage(
+          error instanceof Error
+            ? `Your selection could not be saved: ${error.message}`
+            : 'Your selection could not be saved.'
+        );
+      }
+    });
+    return () => {
+      isCurrent = false;
+    };
+  }, [accountId, draftKey, draftLoadedKey, eventId, quantity, selectedTier, shouldPersistDraft]);
+
   const isModalVisible = checkout.phase === 'in-progress' || checkout.phase === 'error';
 
   const handleTierSelect = (tierId: string) => {
     setSelectedTierId(tierId);
     setQuantity(1);
+    setShouldPersistDraft(true);
+    setHasDraft(true);
+    setDraftMessage(null);
+  };
+
+  const handleClearDraft = async () => {
+    if (!accountId) return;
+    try {
+      await clearCheckoutDraft(eventId, accountId);
+      setHasDraft(false);
+      setShouldPersistDraft(false);
+      setSelectedTierId(firstAvailableTier?.id ?? '');
+      setQuantity(1);
+      setDraftMessage('Saved selection cleared.');
+    } catch (error: unknown) {
+      setDraftMessage(
+        error instanceof Error
+          ? `Saved selection could not be cleared: ${error.message}`
+          : 'Saved selection could not be cleared.'
+      );
+    }
   };
 
   const handleConfirm = async () => {
@@ -97,13 +219,22 @@ export default function CheckoutScreen() {
   // Navigate to the receipt screen once the hook reports success.
   React.useEffect(() => {
     if (checkout.phase === 'success' && checkout.receipt) {
+      if (accountId) {
+        void clearCheckoutDraft(eventId, accountId).catch((error: unknown) => {
+          setDraftMessage(
+            error instanceof Error
+              ? `Purchased selection could not be cleared: ${error.message}`
+              : 'Purchased selection could not be cleared.'
+          );
+        });
+      }
       router.replace({
         pathname: '/checkout/complete',
         params: { receipt: JSON.stringify(checkout.receipt) },
       });
       checkout.reset();
     }
-  }, [checkout.phase, checkout.receipt]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [accountId, checkout.phase, checkout.receipt, eventId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <ScrollView style={styles.container} contentContainerStyle={styles.content}>
@@ -122,6 +253,33 @@ export default function CheckoutScreen() {
         </Text>
       ) : null}
 
+      {draftMessage ? (
+        <Text
+          testID="checkout-draft-message"
+          style={styles.draftMessage}
+          accessibilityRole="alert"
+          accessibilityLiveRegion="polite"
+        >
+          {draftMessage}
+        </Text>
+      ) : null}
+      {!isDraftReady ? (
+        <Text style={styles.draftMessage} accessibilityLiveRegion="polite">
+          Restoring your saved selection…
+        </Text>
+      ) : null}
+
+      {hasDraft ? (
+        <Button
+          testID="checkout-clear-draft"
+          title="Clear saved selection"
+          variant="outline"
+          onPress={handleClearDraft}
+          disabled={checkout.isSubmitting || !isDraftReady}
+          style={styles.clearDraftButton}
+        />
+      ) : null}
+
       <View style={styles.section}>
         <Text style={styles.sectionLabel}>Ticket Tier</Text>
         <TierSelector
@@ -138,10 +296,15 @@ export default function CheckoutScreen() {
             <Text style={styles.sectionLabel}>Quantity</Text>
             <QuantityStepper
               value={quantity}
-              onChange={setQuantity}
+              onChange={(value) => {
+                setQuantity(value);
+                setShouldPersistDraft(true);
+                setHasDraft(true);
+                setDraftMessage(null);
+              }}
               min={1}
               max={maxQuantity}
-              disabled={checkout.isSubmitting || isSelectedSoldOut}
+              disabled={checkout.isSubmitting || isSelectedSoldOut || !isDraftReady}
             />
           </View>
         </View>
@@ -169,7 +332,7 @@ export default function CheckoutScreen() {
               : 'Confirm & Pay with USDC'
         }
         onPress={handleConfirm}
-        disabled={!selectedTier || checkout.isSubmitting || isSelectedSoldOut}
+        disabled={!selectedTier || checkout.isSubmitting || isSelectedSoldOut || !isDraftReady}
         loading={checkout.isSubmitting}
         style={styles.confirmButton}
       />
@@ -258,6 +421,15 @@ const styles = StyleSheet.create({
     color: Colors.primaryText,
     marginBottom: 16,
   },
+  draftMessage: {
+    fontSize: 12,
+    color: Colors.secondaryText,
+    lineHeight: 18,
+    marginBottom: 12,
+  },
+  clearDraftButton: {
+    marginBottom: 18,
+  },
   disclaimer: {
     color: Colors.secondaryText,
     fontSize: 11,
@@ -266,3 +438,9 @@ const styles = StyleSheet.create({
     lineHeight: 16,
   },
 });
+
+function maxQuantityForTier(tier: { remaining?: number }): number {
+  return tier.remaining != null
+    ? Math.max(1, Math.min(MAX_TICKETS_PER_ORDER, tier.remaining))
+    : MAX_TICKETS_PER_ORDER;
+}
