@@ -28,6 +28,7 @@ import Colors from '@/constants/Colors';
 import Button from '@/components/ui/Button';
 import { readTicketTap, NfcTicketToken } from '@/services/nfcService';
 import { BleMeshService, CheckInResult } from '@/services/bleMeshService';
+import { organizerApi } from '@/services/organizerApi';
 
 /** How long the last scan result stays on screen before we re-arm the reader. */
 const RESULT_DISPLAY_MS = 1500;
@@ -53,13 +54,49 @@ function validateTicketToken(token: NfcTicketToken): boolean {
   return Boolean(token.ticketId) && Boolean(token.signature) && ageSeconds < 60;
 }
 
+function formatScanTime(ts: number): string {
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+}
+
 export default function GateScannerScreen() {
   const { gateId, eventId } = useLocalSearchParams<{ gateId?: string; eventId?: string }>();
   const resolvedGateId = gateId ?? 'gate-1';
+  // Explicit event context is required before any lookup or admission.
+  const resolvedEventId = eventId ?? '';
 
   const [state, setState] = useState<ScanState>('idle');
   const [lastTicketId, setLastTicketId] = useState<string | null>(null);
+  const [verifiedAttendee, setVerifiedAttendee] = useState<VerifiedAttendee | null>(null);
+  const [manualRef, setManualRef] = useState('');
+  const [lookupOutcome, setLookupOutcome] = useState<LookupOutcome | null>(null);
+  const [lookupMessage, setLookupMessage] = useState<string | null>(null);
+  const [lookupBusy, setLookupBusy] = useState(false);
+  const [history, setHistory] = useState<ScanHistoryEntry[]>([]);
   const meshRef = useRef<BleMeshService | null>(null);
+  const lookupInFlightRef = useRef(false);
+
+  // Reset history whenever the selected event changes so entries stay scoped.
+  useEffect(() => {
+    setHistory([]);
+  }, [resolvedEventId]);
+
+  const appendHistory = useCallback(
+    (entry: Omit<ScanHistoryEntry, 'id' | 'scannedAt'>) => {
+      setHistory((prev) => {
+        const next: ScanHistoryEntry = {
+          ...entry,
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          scannedAt: Date.now(),
+        };
+        return [next, ...prev].slice(0, MAX_HISTORY_ENTRIES);
+      });
+    },
+    [],
+  );
 
   // Roster search state — kept separate from scan/check-in state.
   const [searchQuery, setSearchQuery] = useState('');
@@ -104,6 +141,7 @@ export default function GateScannerScreen() {
 
   const handleScan = useCallback(async () => {
     setState('waiting');
+    setVerifiedAttendee(null);
     try {
       const token = await readTicketTap();
       const approved = validateTicketToken(token);
@@ -111,6 +149,9 @@ export default function GateScannerScreen() {
 
       meshRef.current?.recordCheckIn(token.ticketId, resolvedGateId, result);
       setLastTicketId(token.ticketId);
+      // NFC taps are validated locally and queued for mesh sync; they are not
+      // server-confirmed until the backend acknowledges them.
+      appendHistory({ reference: token.ticketId, result, confirmed: false });
       setState(result);
       await playFeedback(result);
     } catch (e) {
@@ -120,7 +161,73 @@ export default function GateScannerScreen() {
     } finally {
       setTimeout(() => setState('idle'), RESULT_DISPLAY_MS);
     }
-  }, [playFeedback, resolvedGateId]);
+  }, [appendHistory, playFeedback, resolvedGateId]);
+
+  const handleManualLookup = useCallback(async () => {
+    const reference = manualRef.trim();
+    if (!resolvedEventId) {
+      setLookupOutcome('error');
+      setLookupMessage('Event context is required before lookup.');
+      return;
+    }
+    if (!reference) {
+      setLookupOutcome('invalid');
+      setLookupMessage('Enter an order or ticket reference.');
+      return;
+    }
+    // Guard against repeated submissions while a lookup is in flight.
+    if (lookupInFlightRef.current) return;
+    lookupInFlightRef.current = true;
+    setLookupBusy(true);
+    setLookupOutcome(null);
+    setLookupMessage(null);
+    setVerifiedAttendee(null);
+
+    try {
+      // Always verify through the organizer API; never admit on a local match.
+      const result = await organizerApi.verifyTicketReference({
+        eventId: resolvedEventId,
+        reference,
+        gateId: resolvedGateId,
+      });
+
+      const outcome: LookupOutcome = result.status;
+      setLookupOutcome(outcome);
+      setLookupMessage(result.message ?? null);
+
+      if (outcome === 'approved') {
+        meshRef.current?.recordCheckIn(result.ticketId ?? reference, resolvedGateId, 'approved');
+        setLastTicketId(result.ticketId ?? reference);
+        // Only surface attendee context the server explicitly verified.
+        const attendeeName = result.attendeeName?.trim() || null;
+        const ticketTier = result.ticketTier?.trim() || null;
+        setVerifiedAttendee(
+          attendeeName || ticketTier ? { attendeeName, ticketTier } : null,
+        );
+        // Server explicitly confirmed this admission.
+        appendHistory({
+          reference: result.ticketId ?? reference,
+          result: 'approved',
+          confirmed: true,
+        });
+        setState('approved');
+        await playFeedback('approved');
+      } else {
+        setState('denied');
+        await playFeedback('denied');
+      }
+    } catch (e) {
+      console.warn('Manual ticket lookup failed', e);
+      setLookupOutcome('error');
+      setLookupMessage('Lookup failed. Please try again.');
+      setState('denied');
+      await playFeedback('denied');
+    } finally {
+      lookupInFlightRef.current = false;
+      setLookupBusy(false);
+      setTimeout(() => setState('idle'), RESULT_DISPLAY_MS);
+    }
+  }, [appendHistory, manualRef, playFeedback, resolvedEventId, resolvedGateId]);
 
   /**
    * Event-scoped, read-only roster lookup. Authorization is enforced
@@ -243,10 +350,24 @@ export default function GateScannerScreen() {
 }
 
 function statusLabel(state: ScanState): string {
-  if (state === 'approved') return 'APPROVED';
-  if (state === 'denied') return 'DENIED';
-  return 'Ready';
+  switch (state) {
+    case 'approved':
+      return 'Approved';
+    case 'denied':
+      return 'Denied';
+    case 'waiting':
+      return 'Scanning';
+    default:
+      return 'Ready';
+  }
 }
+
+const statusStyles = StyleSheet.create({
+  idle: { backgroundColor: Colors.surface },
+  waiting: { backgroundColor: Colors.surface },
+  approved: { backgroundColor: Colors.success },
+  denied: { backgroundColor: Colors.danger },
+});
 
 const styles = StyleSheet.create({
   container: {
@@ -258,15 +379,99 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     padding: 24,
   },
-  title: { color: Colors.primaryText, fontSize: 22, fontWeight: '700' },
-  subtitle: { color: Colors.secondaryText, fontSize: 13, marginTop: 4, marginBottom: 32 },
   statusCircle: {
-    width: 200,
-    height: 200,
-    borderRadius: 100,
+    alignSelf: 'center',
+    width: 160,
+    height: 160,
+    borderRadius: 80,
     alignItems: 'center',
     justifyContent: 'center',
-    marginBottom: 32,
+    marginVertical: 16,
+  },
+  statusText: {
+    fontSize: 20,
+    fontWeight: '700',
+    color: Colors.primaryText,
+  },
+  ticketId: {
+    textAlign: 'center',
+    fontSize: 14,
+    color: Colors.secondaryText,
+    marginBottom: 12,
+  },
+  attendeeCard: {
+    padding: 12,
+    borderRadius: 12,
+    backgroundColor: Colors.surface,
+    marginBottom: 12,
+  },
+  attendeeName: {
+    fontSize: 16,
+    fontWeight: '600',
+    color: Colors.primaryText,
+  },
+  attendeeTier: {
+    fontSize: 14,
+    color: Colors.secondaryText,
+  },
+  historySection: {
+    flex: 1,
+    marginTop: 8,
+  },
+  historyTitle: {
+    fontSize: 16,
+    fontWeight: '600',
+    color: Colors.primaryText,
+    marginBottom: 8,
+  },
+  historyEmpty: {
+    fontSize: 14,
+    color: Colors.secondaryText,
+  },
+  historyList: {
+    flex: 1,
+  },
+  historyRow: {
+    paddingVertical: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: Colors.border,
+  },
+  historyRowMain: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+  },
+  historyRef: {
+    fontSize: 15,
+    fontWeight: '600',
+    color: Colors.primaryText,
+  },
+  historyTime: {
+    fontSize: 13,
+    color: Colors.secondaryText,
+  },
+  historyRowMeta: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    marginTop: 4,
+  },
+  historyResult: {
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  historyResultApproved: {
+    color: Colors.success,
+  },
+  historyResultDenied: {
+    color: Colors.danger,
+  },
+  historySource: {
+    fontSize: 12,
+  },
+  historySourceConfirmed: {
+    color: Colors.success,
+  },
+  historySourceQueued: {
+    color: Colors.secondaryText,
   },
   statusText: { color: Colors.primaryText, fontSize: 24, fontWeight: '800' },
   ticketId: { color: Colors.secondaryText, marginBottom: 16 },

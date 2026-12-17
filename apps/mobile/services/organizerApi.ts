@@ -117,6 +117,10 @@ export interface TicketScanResponse {
   ticket_status: string;
   scanned_at?: string;
   message: string;
+  /** Server-verified attendee name, when the backend provides it. */
+  attendee_name?: string;
+  /** Server-verified ticket tier name, when the backend provides it. */
+  ticket_tier?: string;
 }
 
 class OrganizerApiService {
@@ -302,6 +306,10 @@ class OrganizerApiService {
 
     return response.json();
   }
+}
+
+function apiUrl(path: string): string {
+  return `${API_BASE}${path}`;
 }
 
 export const organizerApi = new OrganizerApiService();
