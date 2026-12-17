@@ -37,6 +37,12 @@ type ScanState = 'idle' | 'waiting' | 'approved' | 'denied';
 /** Distinct outcomes surfaced to the organizer for manual lookups. */
 type LookupOutcome = 'approved' | 'duplicate' | 'invalid' | 'already-used' | 'error';
 
+/** Server-verified attendee context shown after a successful scan. */
+type VerifiedAttendee = {
+  attendeeName?: string | null;
+  ticketTier?: string | null;
+};
+
 /** Stand-in for real signature/expiry validation against the event roster. */
 function validateTicketToken(token: NfcTicketToken): boolean {
   const ageSeconds = Math.floor(Date.now() / 1000) - token.timestamp;
@@ -51,6 +57,7 @@ export default function GateScannerScreen() {
 
   const [state, setState] = useState<ScanState>('idle');
   const [lastTicketId, setLastTicketId] = useState<string | null>(null);
+  const [verifiedAttendee, setVerifiedAttendee] = useState<VerifiedAttendee | null>(null);
   const [manualRef, setManualRef] = useState('');
   const [lookupOutcome, setLookupOutcome] = useState<LookupOutcome | null>(null);
   const [lookupMessage, setLookupMessage] = useState<string | null>(null);
@@ -95,6 +102,7 @@ export default function GateScannerScreen() {
 
   const handleScan = useCallback(async () => {
     setState('waiting');
+    setVerifiedAttendee(null);
     try {
       const token = await readTicketTap();
       const approved = validateTicketToken(token);
@@ -131,6 +139,7 @@ export default function GateScannerScreen() {
     setLookupBusy(true);
     setLookupOutcome(null);
     setLookupMessage(null);
+    setVerifiedAttendee(null);
 
     try {
       // Always verify through the organizer API; never admit on a local match.
@@ -147,6 +156,12 @@ export default function GateScannerScreen() {
       if (outcome === 'approved') {
         meshRef.current?.recordCheckIn(result.ticketId ?? reference, resolvedGateId, 'approved');
         setLastTicketId(result.ticketId ?? reference);
+        // Only surface attendee context the server explicitly verified.
+        const attendeeName = result.attendeeName?.trim() || null;
+        const ticketTier = result.ticketTier?.trim() || null;
+        setVerifiedAttendee(
+          attendeeName || ticketTier ? { attendeeName, ticketTier } : null,
+        );
         setState('approved');
         await playFeedback('approved');
       } else {
@@ -183,6 +198,17 @@ export default function GateScannerScreen() {
 
       {lastTicketId && <Text style={styles.ticketId}>Last: {lastTicketId}</Text>}
 
+      {state === 'approved' && verifiedAttendee && (
+        <View style={styles.attendeeCard}>
+          {verifiedAttendee.attendeeName && (
+            <Text style={styles.attendeeName}>{verifiedAttendee.attendeeName}</Text>
+          )}
+          {verifiedAttendee.ticketTier && (
+            <Text style={styles.attendeeTier}>{verifiedAttendee.ticketTier}</Text>
+          )}
+        </View>
+      )}
+
       <Button title="Tap to Scan" onPress={handleScan} disabled={state === 'waiting'} />
 
       <View style={styles.manualSection}>
@@ -203,85 +229,6 @@ export default function GateScannerScreen() {
           disabled={lookupBusy || !resolvedEventId}
         />
         {!resolvedEventId && (
-          <Text style={styles.manualHint}>Event context unavailable — lookup disabled.</Text>
-        )}
-        {lookupOutcome && (
-          <Text style={[styles.lookupResult, lookupResultStyles[lookupOutcome]]}>
-            {lookupOutcomeLabel(lookupOutcome)}
-            {lookupMessage ? ` — ${lookupMessage}` : ''}
-          </Text>
-        )}
-      </View>
-    </SafeAreaView>
-  );
-}
+          <Text style={styles.manualHint}>Ev
 
-function statusLabel(state: ScanState): string {
-  if (state === 'approved') return 'APPROVED';
-  if (state === 'denied') return 'DENIED';
-  return 'Ready';
-}
-
-function lookupOutcomeLabel(outcome: LookupOutcome): string {
-  switch (outcome) {
-    case 'approved':
-      return 'APPROVED';
-    case 'duplicate':
-      return 'DUPLICATE';
-    case 'already-used':
-      return 'ALREADY USED';
-    case 'invalid':
-      return 'INVALID';
-    case 'error':
-      return 'ERROR';
-  }
-}
-
-const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: Colors.darkBackground,
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: 24,
-  },
-  title: { color: Colors.primaryText, fontSize: 22, fontWeight: '700' },
-  subtitle: { color: Colors.secondaryText, fontSize: 13, marginTop: 4, marginBottom: 32 },
-  statusCircle: {
-    width: 200,
-    height: 200,
-    borderRadius: 100,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginBottom: 32,
-  },
-  statusText: { color: Colors.primaryText, fontSize: 24, fontWeight: '800' },
-  ticketId: { color: Colors.secondaryText, marginBottom: 16 },
-  manualSection: { width: '100%', marginTop: 24 },
-  manualLabel: { color: Colors.primaryText, fontSize: 15, fontWeight: '600', marginBottom: 8 },
-  manualInput: {
-    backgroundColor: '#2C2C2E',
-    color: Colors.primaryText,
-    borderRadius: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    marginBottom: 12,
-  },
-  manualHint: { color: Colors.secondaryText, fontSize: 12, marginTop: 8 },
-  lookupResult: { fontSize: 14, fontWeight: '700', marginTop: 12 },
-});
-
-const statusStyles = StyleSheet.create({
-  idle: { backgroundColor: '#2C2C2E' },
-  waiting: { backgroundColor: '#2C2C2E' },
-  approved: { backgroundColor: '#34C759' },
-  denied: { backgroundColor: Colors.accentRed },
-});
-
-const lookupResultStyles = StyleSheet.create({
-  approved: { color: '#34C759' },
-  duplicate: { color: '#FF9F0A' },
-  'already-used': { color: '#FF9F0A' },
-  invalid: { color: Colors.accentRed },
-  error: { color: Colors.accentRed },
-});
+/* … truncated 2411 chars — edit only what you need near the top … */
