@@ -3,6 +3,7 @@ use crate::storage::{
     add_to_active_escrow_total, add_to_daily_withdrawn_amount,
     add_to_total_fees_collected_by_token, add_to_total_volume_processed, add_token_to_whitelist,
     get_admin, get_bulk_refund_index, get_daily_withdrawn_amount, get_discount_code,
+    remove_discount_code,
     get_event_balance, get_event_payments, get_event_registry, get_highest_bid, get_oracle_address,
     get_partial_refund_index, get_partial_refund_percentage, get_payment, get_platform_wallet,
     get_poaps_by_attendee, get_pro_subscription_contract, get_proposal, get_slippage_bps,
@@ -31,7 +32,7 @@ use crate::{
     events::{
         AgoraEvent, AuctionClosedEvent, BidPlacedEvent, BulkRefundProcessedEvent,
         ContractPausedEvent, ContractUpgraded, ContractVerificationFailedEvent,
-        DiscountCodeAppliedEvent, DisputeStatusChangedEvent, EscrowWithdrawalApprovedEvent,
+        DiscountCodeAppliedEvent, DiscountCodeDeactivatedEvent, DisputeStatusChangedEvent, EscrowWithdrawalApprovedEvent,
         EscrowWithdrawalExecutedEvent, EscrowWithdrawalProposedEvent, FeeSettledEvent,
         GlobalPromoAppliedEvent, GovernanceActionExecutedEvent, InitializationEvent,
         MaxTicketsPerWalletUpdatedEvent, OracleUpdatedEvent, PartialRefundProcessedEvent,
@@ -62,6 +63,31 @@ fn require_admin(env: &Env) -> Result<Address, TicketPaymentError> {
     let admin = get_admin(env).ok_or(TicketPaymentError::NotInitialized)?;
     admin.require_auth();
     Ok(admin)
+}
+
+/// Authorizes `caller` to manage discount codes for `event_id`.
+///
+/// The event must exist in the registry (`EventNotFound` otherwise). The caller
+/// must sign and be either the platform admin or that event's organizer
+/// (`NotEventOrganizer` otherwise) — same registry lookup as `set_transfer_fee`.
+fn require_admin_or_event_organizer(
+    env: &Env,
+    caller: &Address,
+    event_id: &String,
+) -> Result<(), TicketPaymentError> {
+    let admin = get_admin(env).ok_or(TicketPaymentError::NotInitialized)?;
+
+    let registry_client = event_registry::Client::new(env, &get_event_registry(env));
+    let event_info = match registry_client.try_get_event(event_id) {
+        Ok(Ok(Some(info))) => info,
+        _ => return Err(TicketPaymentError::EventNotFound),
+    };
+
+    if *caller != admin && *caller != event_info.organizer_address {
+        return Err(TicketPaymentError::NotEventOrganizer);
+    }
+    caller.require_auth();
+    Ok(())
 }
 
 fn event_accepts_token(
@@ -233,7 +259,12 @@ impl TicketPaymentContract {
         }
     }
 
-    /// Creates a limited-time discount code for an event. Only callable by the contract admin.
+    /// Creates a limited-time discount code for an event.
+    ///
+    /// Callable by the platform admin or by the organizer of `event_id`
+    /// (looked up through the event registry); `caller` must sign.
+    /// Returns `EventNotFound` if the event does not exist and
+    /// `NotEventOrganizer` if `caller` is neither admin nor the organizer.
     ///
     /// Validation, in order:
     /// - `percentage` must be in `1..=100`, otherwise `InvalidDiscountPercent`.
@@ -242,13 +273,14 @@ impl TicketPaymentContract {
     /// - `max_uses` must be greater than zero, otherwise `InvalidDiscountMaxUses`.
     pub fn create_discount_code(
         env: Env,
+        caller: Address,
         event_id: String,
         code: String,
         percentage: u32,
         expires_at: u64,
         max_uses: u32,
     ) -> Result<(), TicketPaymentError> {
-        require_admin(&env)?;
+        require_admin_or_event_organizer(&env, &caller, &event_id)?;
         if percentage == 0 || percentage > 100 {
             return Err(TicketPaymentError::InvalidDiscountPercent);
         }
@@ -267,6 +299,36 @@ impl TicketPaymentContract {
                 expires_at,
                 max_uses,
                 current_uses: 0,
+            },
+        );
+        Ok(())
+    }
+
+    /// Deactivates (removes) a per-event discount code, e.g. after it leaked.
+    ///
+    /// Same authorization as `create_discount_code` (admin or event organizer).
+    /// A purchase using the code afterwards fails with `InvalidDiscountCode`,
+    /// exactly like an unknown code. Other codes for the event are untouched.
+    /// Returns `InvalidDiscountCode` if the code does not exist.
+    /// Emits `DiscountCodeDeactivated` for the backend indexer.
+    pub fn deactivate_discount_code(
+        env: Env,
+        caller: Address,
+        event_id: String,
+        code: String,
+    ) -> Result<(), TicketPaymentError> {
+        require_admin_or_event_organizer(&env, &caller, &event_id)?;
+        if get_discount_code(&env, &event_id, &code).is_none() {
+            return Err(TicketPaymentError::InvalidDiscountCode);
+        }
+        remove_discount_code(&env, &event_id, &code);
+        env.events().publish(
+            (AgoraEvent::DiscountCodeDeactivated,),
+            DiscountCodeDeactivatedEvent {
+                event_id,
+                code,
+                deactivated_by: caller,
+                timestamp: env.ledger().timestamp(),
             },
         );
         Ok(())
@@ -2097,8 +2159,31 @@ impl TicketPaymentContract {
     }
 
     /// Returns all payments for a specific buyer.
+    ///
+    /// Kept for compatibility; reads every shard and can exceed per-invocation
+    /// limits for very active wallets. Prefer `get_buyer_payments_page`.
     pub fn get_buyer_payments(env: Env, buyer_address: Address) -> soroban_sdk::Vec<String> {
         crate::storage::get_buyer_payments(&env, buyer_address)
+    }
+
+    /// Returns a page of a buyer's payment ids: up to `limit` ids starting at
+    /// zero-based position `start`, in the same order as `get_buyer_payments`.
+    ///
+    /// `limit` is clamped to `MAX_BATCH_SIZE` (50). A `start` at or past the end
+    /// returns an empty vector. Use `get_buyer_payment_count` to know when to stop.
+    pub fn get_buyer_payments_page(
+        env: Env,
+        buyer_address: Address,
+        start: u32,
+        limit: u32,
+    ) -> soroban_sdk::Vec<String> {
+        let limit = core::cmp::min(limit, MAX_BATCH_SIZE);
+        crate::storage::get_buyer_payments_page(&env, buyer_address, start, limit)
+    }
+
+    /// Returns the number of payment ids indexed for `buyer_address`.
+    pub fn get_buyer_payment_count(env: Env, buyer_address: Address) -> u32 {
+        crate::storage::get_buyer_payment_count(&env, buyer_address)
     }
 
     /// Returns all payment IDs for an event with a specific status.

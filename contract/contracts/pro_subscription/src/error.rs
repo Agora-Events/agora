@@ -26,6 +26,8 @@ pub enum ProSubscriptionError {
     SameAdmin = 15,
     /// Subscription duration is zero or exceeds MAX_SUBSCRIPTION_MONTHS
     InvalidDuration = 16,
+    /// `accept_admin` / `cancel_admin_proposal` called with no pending admin proposal
+    NoPendingAdmin = 17,
 }
 
 impl core::fmt::Display for ProSubscriptionError {
@@ -60,6 +62,9 @@ impl core::fmt::Display for ProSubscriptionError {
             }
             ProSubscriptionError::SameAdmin => {
                 write!(f, "New admin is the same as the current admin")
+            }
+            ProSubscriptionError::NoPendingAdmin => {
+                write!(f, "No pending admin proposal")
             }
             ProSubscriptionError::InvalidDuration => {
                 write!(
@@ -98,6 +103,7 @@ mod tests {
             ProSubscriptionError::SubscriptionAlreadyActive,
             ProSubscriptionError::SameAdmin,
             ProSubscriptionError::InvalidDuration,
+            ProSubscriptionError::NoPendingAdmin,
         ];
 
         for error in variants {

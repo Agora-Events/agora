@@ -3,14 +3,15 @@ use soroban_sdk::{contract, contractimpl, token, Address, BytesN, Env, String};
 use crate::{
     error::ProSubscriptionError,
     events::{
-        AdminUpdatedEvent, ContractUpgradedEvent, InitializationEvent, PaymentTokenUpdatedEvent,
+        AdminProposalCancelledEvent, AdminProposedEvent, AdminUpdatedEvent, ContractUpgradedEvent, InitializationEvent, PaymentTokenUpdatedEvent,
         PlatformWalletUpdatedEvent, PriceUpdatedEvent, ProMemberAddedEvent, ProMemberRemovedEvent,
         ProSubscriptionEvent, SubscriptionCancelledEvent, SubscriptionCreatedEvent,
         SubscriptionExpiredEvent, SubscriptionRenewedEvent,
     },
     storage::{
         add_to_pro_members_list, decrement_total_pro_subscriptions, get_admin, get_payment_token,
-        get_platform_wallet, get_pro_members_list, get_pro_monthly_price, get_subscription,
+        get_pending_admin, get_platform_wallet, get_pro_members_list, remove_pending_admin,
+        set_pending_admin, get_pro_monthly_price, get_subscription,
         get_total_pro_subscriptions, increment_total_pro_subscriptions, is_initialized,
         remove_from_pro_members_list, set_admin, set_initialized, set_payment_token,
         set_platform_wallet, set_pro_monthly_price, set_subscription,
@@ -555,29 +556,84 @@ impl ProSubscriptionContract {
         is_initialized(&env)
     }
 
-    /// Update the admin address (admin only)
-    ///
-    /// Emits an `AdminUpdated` event carrying the old admin, the new admin,
-    /// who performed the update, and the ledger timestamp.
+    /// Deprecated: kept for interface compatibility, now step 1 of the
+    /// two-step transfer. Behaves exactly like `propose_admin`; the admin only
+    /// changes once `new_admin` calls `accept_admin`.
     pub fn update_admin(env: Env, new_admin: Address) -> Result<(), ProSubscriptionError> {
-        let old_admin = require_admin(&env)?;
+        Self::propose_admin(env, new_admin)
+    }
+
+    /// Step 1 of the two-step admin transfer (current admin only).
+    ///
+    /// Stores `new_admin` as the pending admin. Proposing while another
+    /// proposal is pending replaces it (so a typo can be corrected); the
+    /// replaced address can no longer accept. Emits `AdminProposed`.
+    pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), ProSubscriptionError> {
+        let current_admin = require_admin(&env)?;
         validate_address(&env, &new_admin)?;
-        if new_admin == old_admin {
+        if new_admin == current_admin {
             return Err(ProSubscriptionError::SameAdmin);
         }
-        set_admin(&env, &new_admin);
+        let replaced = get_pending_admin(&env);
+        set_pending_admin(&env, &new_admin);
+
+        env.events().publish(
+            (ProSubscriptionEvent::AdminProposed,),
+            AdminProposedEvent {
+                current_admin,
+                proposed_admin: new_admin,
+                replaced,
+                timestamp: env.ledger().timestamp(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Step 2 of the two-step admin transfer: the pending admin accepts.
+    ///
+    /// Requires the pending admin's authorization, so an address that cannot
+    /// sign can never become admin. Clears the proposal and emits `AdminUpdated`.
+    pub fn accept_admin(env: Env) -> Result<(), ProSubscriptionError> {
+        let old_admin = get_admin(&env).ok_or(ProSubscriptionError::NotInitialized)?;
+        let pending = get_pending_admin(&env).ok_or(ProSubscriptionError::NoPendingAdmin)?;
+        pending.require_auth();
+
+        set_admin(&env, &pending);
+        remove_pending_admin(&env);
 
         env.events().publish(
             (ProSubscriptionEvent::AdminUpdated,),
             AdminUpdatedEvent {
                 old_admin: old_admin.clone(),
-                new_admin,
+                new_admin: pending,
                 updated_by: old_admin,
                 timestamp: env.ledger().timestamp(),
             },
         );
-
         Ok(())
+    }
+
+    /// Cancel a pending admin proposal (current admin only).
+    /// Emits `AdminProposalCancelled`.
+    pub fn cancel_admin_proposal(env: Env) -> Result<(), ProSubscriptionError> {
+        let current_admin = require_admin(&env)?;
+        let pending = get_pending_admin(&env).ok_or(ProSubscriptionError::NoPendingAdmin)?;
+        remove_pending_admin(&env);
+
+        env.events().publish(
+            (ProSubscriptionEvent::AdminProposalCancelled,),
+            AdminProposalCancelledEvent {
+                current_admin,
+                cancelled_admin: pending,
+                timestamp: env.ledger().timestamp(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Returns the pending admin proposed via `propose_admin`, if any.
+    pub fn get_pending_admin(env: Env) -> Option<Address> {
+        get_pending_admin(&env)
     }
 
     /// Get the platform wallet address
