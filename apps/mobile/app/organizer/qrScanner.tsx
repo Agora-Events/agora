@@ -9,9 +9,13 @@
  * A manual lookup fallback lets staff enter an order/ticket reference when a
  * QR code is damaged or unavailable. Manual lookups are always verified
  * through the organizer API and require an explicit event context.
+ *
+ * Camera initialization errors are surfaced with a visible recovery state,
+ * distinguishing permission denial from hardware/startup failure, with a
+ * retry action and a route back to the organizer dashboard.
  */
 
-import React, { useCallback, useRef, useState } from 'react';
+import React, { useCallback, useRef, useState, useEffect } from 'react';
 import {
   View,
   Text,
@@ -20,12 +24,14 @@ import {
   Pressable,
   ActivityIndicator,
   TextInput,
+  Alert,
 } from 'react-native';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as Haptics from 'expo-haptics';
 import Colors from '@/constants/Colors';
 import Button from '@/components/ui/Button';
 import { organizerApi } from '@/services/organizerApi';
+import { useRouter } from 'expo-router';
 
 /** How long a scan result stays on screen before the scanner re-arms. */
 const RESULT_DISPLAY_MS = 2000;
@@ -35,9 +41,14 @@ const REPLAY_THRESHOLD_MS = 30_000;
 const DEFAULT_ZOOM = 0;
 /** Step size for the zoom in/out controls. */
 const ZOOM_STEP = 0.1;
+/** Max retries for camera initialization. */
+const MAX_CAMERA_INIT_RETRIES = 3;
 
 type CheckInMode = 'checkin' | 'checkout';
 type ScanState = 'scanning' | 'processing' | 'success' | 'duplicate' | 'invalid' | 'expired' | 'error';
+
+/** Camera initialization state. */
+type CameraInitState = 'checking' | 'ready' | 'permission_denied' | 'hardware_error' | 'unknown_error';
 
 interface ScannedQrPayload {
   payload: {
@@ -85,7 +96,33 @@ function clampZoom(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), max);
 }
 
+function formatCameraError(state: CameraInitState): { title: string; message: string } {
+  switch (state) {
+    case 'permission_denied':
+      return {
+        title: 'Camera Permission Required',
+        message: 'Agora needs camera access to scan attendee ticket QR codes at the gate. Please enable camera permission in system settings.',
+      };
+    case 'hardware_error':
+      return {
+        title: 'Camera Unavailable',
+        message: 'Unable to initialize the camera. This may be a hardware issue or the camera is in use by another app. Try closing other apps and retrying.',
+      };
+    case 'unknown_error':
+      return {
+        title: 'Camera Error',
+        message: 'An unexpected error occurred while starting the camera. Please try again or contact support if the issue persists.',
+      };
+    default:
+      return {
+        title: 'Camera Error',
+        message: 'Unable to start the camera.',
+      };
+  }
+}
+
 export default function QrScannerScreen() {
+  const router = useRouter();
   const [permission, requestPermission] = useCameraPermissions();
   const [mode, setMode] = useState<CheckInMode>('checkin');
   const [state, setState] = useState<ScanState>('scanning');
@@ -99,6 +136,11 @@ export default function QrScannerScreen() {
   const [zoomRange, setZoomRange] = useState<{ min: number; max: number } | null>(null);
   const lockedRef = useRef(false);
 
+  // Camera initialization state
+  const [cameraInitState, setCameraInitState] = useState<CameraInitState>('checking');
+  const [cameraInitRetries, setCameraInitRetries] = useState(0);
+  const cameraReadyRef = useRef(false);
+
   const handleCameraReady = useCallback(() => {
     // Expo Camera exposes zoom support via the camera's available zoom range.
     // When the active camera reports a range, enable controls; otherwise hide them.
@@ -110,7 +152,65 @@ export default function QrScannerScreen() {
     } else {
       setZoomRange(null);
     }
+    if (!cameraReadyRef.current) {
+      cameraReadyRef.current = true;
+      setCameraInitState('ready');
+      setCameraInitRetries(0);
+    }
   }, []);
+
+  // Handle camera initialization failure
+  const handleCameraError = useCallback((error: unknown) => {
+    console.warn('Camera initialization error:', error);
+    cameraReadyRef.current = false;
+
+    // Determine error type from error message/code
+    const errorMsg = error instanceof Error ? error.message : String(error);
+    let newState: CameraInitState = 'unknown_error';
+
+    if (
+      errorMsg.includes('permission') ||
+      errorMsg.includes('denied') ||
+      errorMsg.includes('unauthorized') ||
+      errorMsg.includes('not authorized') ||
+      errorMsg.includes('Privacy') ||
+      errorMsg.includes('privacy')
+    ) {
+      newState = 'permission_denied';
+    } else if (
+      errorMsg.includes('in use') ||
+      errorMsg.includes('busy') ||
+      errorMsg.includes('hardware') ||
+      errorMsg.includes('device') ||
+      errorMsg.includes('not available') ||
+      errorMsg.includes('no camera') ||
+      errorMsg.includes('Camera not available')
+    ) {
+      newState = 'hardware_error';
+    }
+
+    setCameraInitState(newState);
+  }, []);
+
+  const retryCameraInit = useCallback(() => {
+    if (cameraInitRetries >= MAX_CAMERA_INIT_RETRIES) {
+      Alert.alert(
+        'Max Retries Reached',
+        'Camera initialization failed after multiple attempts. Please restart the app or try again later.',
+        [{ text: 'OK', style: 'default' }]
+      );
+      return;
+    }
+    setCameraInitRetries((prev) => prev + 1);
+    setCameraInitState('checking');
+    cameraReadyRef.current = false;
+    // The CameraView will re-attempt initialization when the key changes
+    // We force a remount by toggling a key prop on the CameraView
+  }, [cameraInitRetries]);
+
+  const goToDashboard = useCallback(() => {
+    router.replace('/organizer');
+  }, [router]);
 
   const adjustZoom = useCallback(
     (delta: number) => {
@@ -234,28 +334,95 @@ export default function QrScannerScreen() {
     }
   }, [eventId, manualRef, manualBusy, mode, resolveScan]);
 
-  if (!permission) {
+  // Render camera error recovery UI
+  if (cameraInitState !== 'ready') {
+    const errorInfo = formatCameraError(cameraInitState);
+    const isPermissionError = cameraInitState === 'permission_denied';
+
     return (
-      <SafeAreaView style={styles.container}>
-        <ActivityIndicator color={Colors.primaryText} size="large" accessible={false} />
+      <SafeAreaView style={styles.errorContainer}>
+        <View style={styles.errorCard}>
+          <ActivityIndicator color={Colors.primaryText} size="large" accessible={false} style={styles.errorSpinner} />
+          <Text style={styles.errorTitle} accessibilityRole="header">{errorInfo.title}</Text>
+          <Text style={styles.errorMessage}>{errorInfo.message}</Text>
+
+          {isPermissionError ? (
+            <Button
+              title="Open Settings"
+              onPress={() => {
+                // On iOS, this opens app settings; on Android, it opens app info
+                // The user must manually toggle the permission
+                if (permission?.canAskAgain) {
+                  requestPermission();
+                }
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Open Settings"
+              accessibilityHint="Opens system settings to grant camera permission"
+            />
+          ) : (
+            <>
+              <Button
+                title="Retry Camera"
+                onPress={retryCameraInit}
+                disabled={cameraInitRetries >= MAX_CAMERA_INIT_RETRIES}
+                accessibilityRole="button"
+                accessibilityLabel="Retry Camera Initialization"
+                accessibilityHint="Attempts to initialize the camera again"
+              />
+              <Button
+                title="Go to Dashboard"
+                variant="outline"
+                onPress={goToDashboard}
+                accessibilityRole="button"
+                accessibilityLabel="Go to Organizer Dashboard"
+                accessibilityHint="Returns to the organizer dashboard without scanning"
+              />
+            </>
+          )}
+
+          <Text style={styles.retryCount}>
+            Attempt {cameraInitRetries + 1} of {MAX_CAMERA_INIT_RETRIES}
+          </Text>
+        </View>
       </SafeAreaView>
     );
   }
 
-  if (!permission.granted) {
+  // Permission still being checked
+  if (!permission) {
     return (
-      <SafeAreaView style={styles.container}>
-        <Text style={styles.title} accessibilityRole="header">Camera access needed</Text>
-        <Text style={styles.subtitle}>
-          Agora needs camera access to scan attendee ticket QR codes at the gate.
-        </Text>
-        <Button
-          title="Grant Camera Access"
-          onPress={requestPermission}
-          accessibilityRole="button"
-          accessibilityLabel="Grant Camera Access"
-          accessibilityHint="Prompts for permission to access your camera for scanning ticket QR codes"
-        />
+      <SafeAreaView style={styles.loadingContainer}>
+        <ActivityIndicator color={Colors.primaryText} size="large" accessible={false} />
+        <Text style={styles.loadingText}>Checking camera permission…</Text>
+      </SafeAreaView>
+    );
+  }
+
+  // Permission explicitly denied (useCameraPermissions returns granted: false)
+  if (!permission.granted) {
+    const errorInfo = formatCameraError('permission_denied');
+    return (
+      <SafeAreaView style={styles.errorContainer}>
+        <View style={styles.errorCard}>
+          <Text style={styles.errorTitle} accessibilityRole="header">{errorInfo.title}</Text>
+          <Text style={styles.errorMessage}>{errorInfo.message}</Text>
+          <Button
+            title="Grant Camera Access"
+            onPress={requestPermission}
+            accessibilityRole="button"
+            accessibilityLabel="Grant Camera Access"
+            accessibilityHint="Prompts for permission to access your camera for scanning ticket QR codes"
+          />
+          <Button
+            title="Go to Dashboard"
+            variant="outline"
+            onPress={goToDashboard}
+            accessibilityRole="button"
+            accessibilityLabel="Go to Organizer Dashboard"
+            accessibilityHint="Returns to the organizer dashboard without scanning"
+          />
+        </View>
       </SafeAreaView>
     );
   }
@@ -297,6 +464,10 @@ export default function QrScannerScreen() {
         onCameraReady={handleCameraReady}
         onBarcodeScanned={state === 'scanning' ? handleBarcodeScanned : undefined}
         barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
+        // Force remount on retry by using cameraInitRetries as key
+        key={`camera-${cameraInitRetries}`}
+        // Handle camera initialization errors
+        onError={handleCameraError}
       />
 
       {zoomRange ? (
@@ -391,6 +562,57 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: Colors.background,
     padding: 16,
+  },
+  loadingContainer: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: Colors.background,
+  },
+  loadingText: {
+    marginTop: 16,
+    color: Colors.secondaryText,
+    fontSize: 16,
+  },
+  errorContainer: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: Colors.background,
+    padding: 24,
+  },
+  errorCard: {
+    width: '100%',
+    maxWidth: 400,
+    alignItems: 'center',
+    padding: 24,
+    backgroundColor: Colors.surface,
+    borderRadius: 16,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: Colors.border,
+  },
+  errorSpinner: {
+    marginBottom: 16,
+  },
+  errorTitle: {
+    fontSize: 20,
+    fontWeight: '700',
+    color: Colors.primaryText,
+    textAlign: 'center',
+    marginBottom: 8,
+  },
+  errorMessage: {
+    fontSize: 15,
+    color: Colors.secondaryText,
+    textAlign: 'center',
+    marginBottom: 24,
+    lineHeight: 22,
+  },
+  retryCount: {
+    marginTop: 16,
+    fontSize: 12,
+    color: Colors.tertiaryText,
+    textAlign: 'center',
   },
   title: {
     fontSize: 22,
