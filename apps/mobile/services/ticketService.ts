@@ -4,11 +4,56 @@ import { apiUrl } from '@/constants/api';
 
 export interface AttendeeTicket {
   id: string;
+  eventId?: string;
   eventTitle: string;
   date: string;
   seat: string;
   txHash: string;
   status?: string;
+  quantity?: number;
+}
+
+export interface AttendeeTicketEventGroup {
+  key: string;
+  eventId?: string;
+  eventTitle: string;
+  date: string;
+  ticketCount: number;
+  tickets: AttendeeTicket[];
+}
+
+export function groupTicketsByEvent(tickets: AttendeeTicket[]): AttendeeTicketEventGroup[] {
+  const groups = new Map<string, AttendeeTicketEventGroup>();
+  for (const ticket of tickets) {
+    const key = JSON.stringify([ticket.eventId ?? ticket.eventTitle, ticket.date]);
+    const group = groups.get(key) ?? {
+      key,
+      eventId: ticket.eventId,
+      eventTitle: ticket.eventTitle,
+      date: ticket.date,
+      ticketCount: 0,
+      tickets: [],
+    };
+    group.tickets.push(ticket);
+    group.ticketCount += ticket.quantity ?? 1;
+    groups.set(key, group);
+  }
+
+  return [...groups.values()]
+    .map((group) => ({
+      ...group,
+      tickets: group.tickets.slice().sort((a, b) => a.id.localeCompare(b.id)),
+    }))
+    .sort((a, b) => {
+      const aTime = Date.parse(a.date);
+      const bTime = Date.parse(b.date);
+      if (!Number.isNaN(aTime) && !Number.isNaN(bTime) && aTime !== bTime) {
+        return aTime - bTime;
+      }
+      if (!Number.isNaN(aTime) && Number.isNaN(bTime)) return -1;
+      if (Number.isNaN(aTime) && !Number.isNaN(bTime)) return 1;
+      return a.eventTitle.localeCompare(b.eventTitle) || a.date.localeCompare(b.date);
+    });
 }
 
 export const FALLBACK_TICKETS: AttendeeTicket[] = [
@@ -63,8 +108,9 @@ export async function fetchAttendeeTickets(): Promise<AttendeeTicket[]> {
     const rawTickets = body?.data?.upcoming || body?.data || body?.tickets || [];
 
     if (Array.isArray(rawTickets) && rawTickets.length > 0) {
-      const tickets: AttendeeTicket[] = rawTickets.map((t: any) => ({
-        id: t.id || `T-${Math.floor(1000 + Math.random() * 9000)}`,
+      const tickets: AttendeeTicket[] = rawTickets.map((t: any, index: number) => ({
+        id: t.id || t.stellar_id || `ticket-${index + 1}`,
+        eventId: t.event_id || t.eventId,
         eventTitle: t.event_title || t.eventTitle || 'Untitled Event',
         date: t.event_start_time
           ? new Date(t.event_start_time).toLocaleDateString('en-US', {
@@ -76,6 +122,7 @@ export async function fetchAttendeeTickets(): Promise<AttendeeTicket[]> {
         seat: t.ticket_tier_name || t.seat || 'General Admission',
         txHash: t.transaction_hash || t.txHash || '0x...stellar',
         status: t.status || 'valid',
+        quantity: Number.isInteger(t.quantity) && t.quantity > 0 ? t.quantity : 1,
       }));
 
       await AsyncStorage.setItem(TICKETS_STORAGE_KEY, JSON.stringify(tickets));
@@ -87,7 +134,11 @@ export async function fetchAttendeeTickets(): Promise<AttendeeTicket[]> {
     if (err instanceof NetworkError) {
       throw err;
     }
-    if (err?.name === 'TypeError' || err?.message?.includes('Network') || err?.message?.includes('fetch')) {
+    if (
+      err?.name === 'TypeError' ||
+      err?.message?.includes('Network') ||
+      err?.message?.includes('fetch')
+    ) {
       throw new NetworkError('Network request failed. Please check your connection.');
     }
     throw err;

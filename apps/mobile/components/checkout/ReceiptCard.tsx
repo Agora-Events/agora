@@ -11,41 +11,111 @@ interface ReceiptCardProps {
 }
 
 export default function ReceiptCard({ receipt }: ReceiptCardProps) {
-  const completedAtLabel = formatTimestamp(receipt.completedAt);
+  const orderReference = receipt.paymentId || receipt.ticketId;
+  const completedAtLabel = receipt.completedAt ? formatTimestamp(receipt.completedAt) : null;
 
   return (
-    <View style={styles.card}>
+    <View style={styles.card} accessibilityLabel="Purchase receipt">
       <View style={styles.successBadge}>
         <Text style={styles.successBadgeText}>✓ Purchase Confirmed</Text>
       </View>
 
-      <Text style={styles.eventTitle}>{receipt.eventTitle}</Text>
+      <Text style={styles.eventTitle}>{receipt.eventTitle || 'Event details unavailable'}</Text>
       <Text style={styles.tierName}>
-        {receipt.tierName} × {receipt.quantity}
+        {receipt.tierName || 'Ticket tier unavailable'} × {receipt.quantity ?? 1}
       </Text>
 
       <View style={styles.divider} />
 
       <Row label="Ticket ID" value={receipt.ticketId} monospace />
-      <Row label="Payment ID" value={receipt.paymentId} monospace />
-      <Row label="Purchased" value={completedAtLabel} />
-      <Row label="Buyer wallet" value={truncateAddress(receipt.buyerPublicKey)} monospace />
+      <OrderReferenceRow value={orderReference} />
+      {completedAtLabel ? <Row label="Purchased" value={completedAtLabel} /> : null}
 
-      <View style={styles.divider} />
+      {receipt.unitPriceUsdc != null ||
+      receipt.platformFeeUsdc != null ||
+      receipt.totalPaidUsdc != null ? (
+        <>
+          <View style={styles.divider} />
 
-      <Row label={`Unit price × ${receipt.quantity}`} value={`${formatUsdc(receipt.unitPriceUsdc)} USDC`} />
-      <Row
-        label="Est. platform fee (from organizer payout)"
-        value={`${formatUsdc(receipt.platformFeeUsdc)} USDC`}
-        muted
-      />
-      <Row label="Total paid" value={`${formatUsdc(receipt.totalPaidUsdc)} USDC`} emphasize />
+          {receipt.unitPriceUsdc != null ? (
+            <Row
+              label={`Unit price × ${receipt.quantity ?? 1}`}
+              value={`${formatUsdc(receipt.unitPriceUsdc)} USDC`}
+            />
+          ) : null}
+          {receipt.platformFeeUsdc != null ? (
+            <Row
+              label="Est. platform fee (from organizer payout)"
+              value={`${formatUsdc(receipt.platformFeeUsdc)} USDC`}
+              muted
+            />
+          ) : null}
+          {receipt.totalPaidUsdc != null ? (
+            <Row label="Total paid" value={`${formatUsdc(receipt.totalPaidUsdc)} USDC`} emphasize />
+          ) : null}
+        </>
+      ) : null}
 
-      <View style={styles.divider} />
-
-      <TxHashRow label="Approval tx" hash={receipt.approvalTxHash} />
-      <TxHashRow label="Payment tx" hash={receipt.paymentTxHash} />
+      {receipt.approvalTxHash || receipt.paymentTxHash ? (
+        <>
+          <View style={styles.divider} />
+          {receipt.approvalTxHash ? (
+            <TxHashRow label="Approval tx" hash={receipt.approvalTxHash} />
+          ) : null}
+          {receipt.paymentTxHash ? (
+            <TxHashRow label="Payment tx" hash={receipt.paymentTxHash} />
+          ) : null}
+        </>
+      ) : null}
     </View>
+  );
+}
+
+function useCopyFeedback(): [boolean, () => void] {
+  const [copied, setCopied] = React.useState(false);
+  const timer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  React.useEffect(
+    () => () => {
+      if (timer.current) clearTimeout(timer.current);
+    },
+    []
+  );
+
+  const showCopied = () => {
+    if (timer.current) clearTimeout(timer.current);
+    setCopied(true);
+    timer.current = setTimeout(() => setCopied(false), 1500);
+  };
+
+  return [copied, showCopied];
+}
+
+function OrderReferenceRow({ value }: { value: string }) {
+  const [copied, showCopied] = useCopyFeedback();
+
+  const handleCopy = async () => {
+    await Clipboard.setStringAsync(value);
+    showCopied();
+  };
+
+  return (
+    <Pressable
+      testID="order-reference"
+      onPress={handleCopy}
+      style={styles.txRow}
+      accessibilityRole="button"
+      accessibilityLabel={`Order reference ${value}`}
+      accessibilityHint="Copies the order reference to the clipboard"
+    >
+      <View style={styles.txTextContainer}>
+        <Text style={styles.rowLabel}>Order reference</Text>
+        <Text style={styles.txHash} numberOfLines={2}>
+          {value}
+        </Text>
+      </View>
+      <Text style={styles.copyLabel}>{copied ? 'Copied!' : 'Copy'}</Text>
+    </Pressable>
   );
 }
 
@@ -81,12 +151,11 @@ function Row({
 }
 
 function TxHashRow({ label, hash }: { label: string; hash: string }) {
-  const [copied, setCopied] = React.useState(false);
+  const [copied, showCopied] = useCopyFeedback();
 
   const handleCopy = async () => {
     await Clipboard.setStringAsync(hash);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    showCopied();
   };
 
   return (
@@ -101,9 +170,7 @@ function TxHashRow({ label, hash }: { label: string; hash: string }) {
         <Text style={styles.txHash} numberOfLines={1}>
           {truncateHash(hash)}
         </Text>
-        <Text style={styles.explorerLink}>
-          {`${STELLAR_EXPERT_BASE}/${hash}`}
-        </Text>
+        <Text style={styles.explorerLink}>{`${STELLAR_EXPERT_BASE}/${hash}`}</Text>
       </View>
       <Text style={styles.copyLabel}>{copied ? 'Copied!' : 'Copy'}</Text>
     </Pressable>
@@ -115,14 +182,10 @@ function truncateHash(hash: string): string {
   return `${hash.slice(0, 8)}...${hash.slice(-8)}`;
 }
 
-function truncateAddress(address: string): string {
-  if (address.length <= 12) return address;
-  return `${address.slice(0, 6)}...${address.slice(-6)}`;
-}
-
 function formatTimestamp(iso: string): string {
   try {
-    return new Date(iso).toLocaleString();
+    const date = new Date(iso);
+    return Number.isNaN(date.getTime()) ? iso : date.toLocaleString();
   } catch {
     return iso;
   }

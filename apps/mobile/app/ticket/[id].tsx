@@ -33,6 +33,8 @@ import {
   Alert,
   ActivityIndicator,
   TouchableOpacity,
+  Linking,
+  Platform,
 } from 'react-native';
 import { useLocalSearchParams } from 'expo-router';
 import Colors from '@/constants/Colors';
@@ -45,6 +47,7 @@ import { getTicketSecret } from '@/services/ticketVault';
 import { getTicket, type TicketDetails } from '@/services/paymentsApi';
 import { deriveTicketKeyPair } from '@/lib/crypto';
 import DynamicQrView from '@/components/ticket/DynamicQrView';
+import { createTicketPass, type TicketPassPlatform } from '@/services/ticketPasses';
 
 function formatTicketDate(value: string | null): string {
   if (!value) return 'Date unavailable';
@@ -87,6 +90,8 @@ export default function TicketDetailsScreen() {
   const [vaultSecretKey, setVaultSecretKey] = useState<Uint8Array | null>(null);
   const [vaultError, setVaultError] = useState<string | null>(null);
   const [vaultLoading, setVaultLoading] = useState(false);
+  const [walletPassLoading, setWalletPassLoading] = useState(false);
+  const [walletPassError, setWalletPassError] = useState<string | null>(null);
 
   const biometric = useBiometricAuth();
 
@@ -191,11 +196,37 @@ export default function TicketDetailsScreen() {
     biometric.reset();
   }, [biometric]);
 
+  const handleAddToWallet = async () => {
+    if (!ticket) return;
+    if (Platform.OS !== 'ios' && Platform.OS !== 'android') {
+      setWalletPassError(
+        'Wallet passes are available in the iOS or Android app. You can still show your entry QR code here.'
+      );
+      return;
+    }
+
+    setWalletPassError(null);
+    setWalletPassLoading(true);
+    try {
+      const platform: TicketPassPlatform = Platform.OS === 'ios' ? 'apple' : 'google';
+      const saveUrl = await createTicketPass(ticket.id, platform);
+      await Linking.openURL(saveUrl);
+    } catch (error) {
+      setWalletPassError(
+        error instanceof Error
+          ? error.message
+          : 'Wallet pass could not be created. Please try again.'
+      );
+    } finally {
+      setWalletPassLoading(false);
+    }
+  };
+
   const handleTransferSubmit = async () => {
     // Validate target string against Stellar public key constraints or email
     const isEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipientAddress);
     const isStellarKey = recipientAddress.startsWith('G') && recipientAddress.length === 56;
-    
+
     if (!isStellarKey && !isEmail) {
       setRecipientError('Invalid input. Must be a valid Stellar Public Key (starts with "G", 56 chars) or email.');
       return;
@@ -209,13 +240,13 @@ export default function TicketDetailsScreen() {
       if (!secretKey) {
         throw new Error('No local Stellar wallet found.');
       }
-      
+
       const keypair = Keypair.fromSecret(secretKey);
       const server = new Horizon.Server('https://horizon-testnet.stellar.org');
-      
+
       const account = await server.loadAccount(keypair.publicKey());
       const fee = await server.fetchBaseFee();
-      
+
       // Mocking the contract call to `ticket_payment` / `transfer_ticket`
       const tx = new TransactionBuilder(account, {
         fee: fee.toString(),
@@ -224,10 +255,10 @@ export default function TicketDetailsScreen() {
         .addMemo({ type: 'text', value: 'transfer_ticket' } as any)
         .setTimeout(30)
         .build();
-        
+
       tx.sign(keypair);
       await server.submitTransaction(tx);
-      
+
       setTicketStatus('Transferred');
       setTransferModalOpen(false);
       Alert.alert('Success', 'Ticket successfully transferred!');
@@ -252,13 +283,13 @@ export default function TicketDetailsScreen() {
       if (!secretKey) {
         throw new Error('No local Stellar wallet found.');
       }
-      
+
       const keypair = Keypair.fromSecret(secretKey);
       const server = new Horizon.Server('https://horizon-testnet.stellar.org');
-      
+
       const account = await server.loadAccount(keypair.publicKey());
       const fee = await server.fetchBaseFee();
-      
+
       // Mocking the contract call to `ticket_payment` escrow listing
       const tx = new TransactionBuilder(account, {
         fee: fee.toString(),
@@ -267,10 +298,10 @@ export default function TicketDetailsScreen() {
         .addMemo({ type: 'text', value: `list_ticket:${priceNum}` } as any)
         .setTimeout(30)
         .build();
-        
+
       tx.sign(keypair);
       await server.submitTransaction(tx);
-      
+
       setTicketStatus('Listed');
       setSellModalOpen(false);
       Alert.alert('Success', 'Ticket successfully listed for secondary sale!');
@@ -308,7 +339,7 @@ export default function TicketDetailsScreen() {
   return (
     <ScrollView style={styles.container} contentContainerStyle={styles.content}>
       <Text style={styles.header}>Ticket Details</Text>
-      
+
       <View style={styles.ticketCard}>
         <View style={styles.ticketHeader}>
           <Text style={styles.ticketId}>{ticket.id}</Text>
@@ -414,16 +445,45 @@ export default function TicketDetailsScreen() {
             accessibilityRole="button"
             accessibilityLabel="Show Ticket QR"
             accessibilityHint="Prompts for biometric authentication to display your ticket entry QR code"
-            accessibilityState={{ disabled: vaultLoading || biometric.state === 'unavailable' }}
+            accessibilityState={{ disabled: vaultLoading }}
             style={styles.actionButton}
           />
         )}
       </View>
 
+      <View style={styles.walletSection}>
+        <Text style={styles.sectionTitle}>Device Wallet</Text>
+        {walletPassError ? (
+          <View style={styles.errorBox} accessibilityRole="alert" accessibilityLiveRegion="polite">
+            <Text style={styles.errorText}>{walletPassError}</Text>
+          </View>
+        ) : null}
+        <Button
+          testID="ticket-add-to-wallet"
+          title={
+            Platform.OS === 'ios'
+              ? 'Add to Apple Wallet'
+              : Platform.OS === 'android'
+                ? 'Add to Google Wallet'
+                : 'Add to Device Wallet'
+          }
+          onPress={handleAddToWallet}
+          loading={walletPassLoading}
+          disabled={walletPassLoading}
+          accessibilityRole="button"
+          accessibilityHint="Requests a secure wallet pass for this ticket"
+          accessibilityState={{ disabled: walletPassLoading }}
+          style={styles.actionButton}
+        />
+        <Text style={styles.walletFallback}>
+          If wallet passes are unavailable, use the entry QR code above.
+        </Text>
+      </View>
+
       <View style={styles.actionsContainer}>
-        <Button 
-          title="Transfer Ticket" 
-          onPress={() => setTransferModalOpen(true)} 
+        <Button
+          title="Transfer Ticket"
+          onPress={() => setTransferModalOpen(true)}
           disabled={ticketStatus !== 'Active'}
           accessibilityRole="button"
           accessibilityLabel="Transfer Ticket"
@@ -431,9 +491,9 @@ export default function TicketDetailsScreen() {
           accessibilityState={{ disabled: ticketStatus !== 'Active' }}
           style={styles.actionButton}
         />
-        <Button 
-          title="Sell Ticket" 
-          onPress={() => setSellModalOpen(true)} 
+        <Button
+          title="Sell Ticket"
+          onPress={() => setSellModalOpen(true)}
           disabled={ticketStatus !== 'Active'}
           accessibilityRole="button"
           accessibilityLabel="Sell Ticket"
@@ -693,6 +753,15 @@ const styles = StyleSheet.create({
   // ── QR / biometric gate section ──────────────────────────────────────────
   qrSection: {
     marginBottom: 24,
+  },
+  walletSection: {
+    marginBottom: 24,
+  },
+  walletFallback: {
+    color: Colors.secondaryText,
+    fontSize: 12,
+    lineHeight: 18,
+    marginTop: 2,
   },
   sectionTitle: {
     fontSize: 16,

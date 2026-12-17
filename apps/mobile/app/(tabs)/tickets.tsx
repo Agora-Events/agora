@@ -8,20 +8,24 @@ import {
   TouchableOpacity,
   ActivityIndicator,
 } from 'react-native';
+import { useRouter } from 'expo-router';
 import NetInfo, { NetInfoState } from '@react-native-community/netinfo';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '@/hooks/useTheme';
-import Colors from '@/constants/Colors';
 import {
   AttendeeTicket,
   FALLBACK_TICKETS,
   fetchAttendeeTickets,
   getCachedAttendeeTickets,
+  groupTicketsByEvent,
 } from '@/services/ticketService';
 
 export default function TicketsScreen() {
   const { theme, palette } = useTheme();
+  const router = useRouter();
   const [tickets, setTickets] = useState<AttendeeTicket[]>(FALLBACK_TICKETS);
+  const [groupedView, setGroupedView] = useState(true);
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [refreshing, setRefreshing] = useState(false);
   const [isRetrying, setIsRetrying] = useState(false);
   const [networkError, setNetworkError] = useState<string | null>(null);
@@ -86,6 +90,59 @@ export default function TicketsScreen() {
     }
   }, [loadTickets]);
 
+  const ticketGroups = groupTicketsByEvent(tickets);
+  const renderTicket = (ticket: AttendeeTicket) => (
+    <TouchableOpacity
+      key={ticket.id}
+      testID="ticket-card"
+      style={[
+        styles.ticketCard,
+        {
+          backgroundColor: theme.cardBackground,
+          borderColor: theme.border,
+          borderLeftColor: palette.primaryYellow,
+        },
+      ]}
+      onPress={() => router.push({ pathname: '/ticket/[id]', params: { id: ticket.id } })}
+      accessibilityRole="button"
+      accessibilityLabel={`${ticket.eventTitle}, ${ticket.date}, ${ticket.seat}, ticket ${ticket.id}`}
+      accessibilityHint="Opens ticket details and entry QR code"
+    >
+      <View style={styles.ticketHeader}>
+        <Text style={[styles.ticketId, { color: theme.icon }]}>{ticket.id}</Text>
+        <Text
+          style={[
+            styles.verifiedBadge,
+            {
+              backgroundColor: theme.successBadgeBackground,
+              color: theme.successBadgeText,
+            },
+          ]}
+        >
+          Verified
+        </Text>
+      </View>
+
+      <Text style={[styles.eventTitle, { color: theme.text }]}>{ticket.eventTitle}</Text>
+
+      <View style={styles.detailsRow}>
+        <View>
+          <Text style={[styles.label, { color: theme.icon }]}>Date</Text>
+          <Text style={[styles.value, { color: theme.text }]}>{ticket.date}</Text>
+        </View>
+        <View>
+          <Text style={[styles.label, { color: theme.icon }]}>Section/Seat</Text>
+          <Text style={[styles.value, { color: theme.text }]}>{ticket.seat}</Text>
+        </View>
+      </View>
+
+      <View style={[styles.txContainer, { borderTopColor: theme.border }]}>
+        <Text style={[styles.txLabel, { color: theme.icon }]}>Transaction Hash</Text>
+        <Text style={[styles.txValue, { color: palette.primaryYellow }]}>{ticket.txHash}</Text>
+      </View>
+    </TouchableOpacity>
+  );
+
   return (
     <View style={[styles.container, { backgroundColor: theme.background }]}>
       {/* Network Error Retry Banner */}
@@ -136,65 +193,72 @@ export default function TicketsScreen() {
             testID="tickets-refresh-control"
             refreshing={refreshing}
             onRefresh={onRefresh}
-            tintColor={Colors.palette.primaryYellow}
-            colors={[Colors.palette.primaryYellow]}
+            tintColor={palette.primaryYellow}
+            colors={[palette.primaryYellow]}
           />
         }
       >
         <Text style={[styles.header, { color: theme.text }]}>My Tickets</Text>
 
         {tickets.length > 0 ? (
-          tickets.map((ticket) => (
-            <View
-              key={ticket.id}
-              testID="ticket-card"
-              style={[
-                styles.ticketCard,
-                {
-                  backgroundColor: theme.cardBackground,
-                  borderColor: theme.border,
-                  borderLeftColor: palette.primaryYellow,
-                },
-              ]}
+          <>
+            <TouchableOpacity
+              testID="tickets-view-toggle"
+              onPress={() => setGroupedView((current) => !current)}
+              style={[styles.viewToggle, { borderColor: theme.border }]}
+              accessibilityRole="button"
+              accessibilityState={{ selected: groupedView }}
+              accessibilityLabel={
+                groupedView ? 'Show tickets without event groups' : 'Group tickets by event'
+              }
             >
-              <View style={styles.ticketHeader}>
-                <Text style={[styles.ticketId, { color: theme.icon }]}>{ticket.id}</Text>
-                <Text
-                  style={[
-                    styles.verifiedBadge,
-                    {
-                      backgroundColor: theme.successBadgeBackground,
-                      color: theme.successBadgeText,
-                    },
-                  ]}
-                >
-                  Verified
-                </Text>
-              </View>
-
-              <Text style={[styles.eventTitle, { color: theme.text }]}>
-                {ticket.eventTitle}
+              <Text style={[styles.viewToggleText, { color: palette.primaryYellow }]}>
+                {groupedView ? 'Show all tickets' : 'Group by event'}
               </Text>
-
-              <View style={styles.detailsRow}>
-                <View>
-                  <Text style={[styles.label, { color: theme.icon }]}>Date</Text>
-                  <Text style={[styles.value, { color: theme.text }]}>{ticket.date}</Text>
-                </View>
-                <View>
-                  <Text style={[styles.label, { color: theme.icon }]}>Section/Seat</Text>
-                  <Text style={[styles.value, { color: theme.text }]}>{ticket.seat}</Text>
-                </View>
-              </View>
-
-              <View style={[styles.txContainer, { borderTopColor: theme.border }]}>
-                <Text style={[styles.txLabel, { color: theme.icon }]}>Transaction Hash</Text>
-                <Text style={[styles.txValue, { color: palette.primaryYellow }]}>
-                  {ticket.txHash}
-                </Text>
-              </View>
-            </View>
-          ))
+            </TouchableOpacity>
+            {groupedView
+              ? ticketGroups.map((group) => {
+                  const isExpanded = !collapsedGroups[group.key];
+                  return (
+                    <View key={group.key} style={styles.eventGroup}>
+                      <TouchableOpacity
+                        testID={`event-group-${group.key}`}
+                        style={[styles.groupHeader, { borderColor: theme.border }]}
+                        onPress={() =>
+                          setCollapsedGroups((current) => ({
+                            ...current,
+                            [group.key]: !current[group.key],
+                          }))
+                        }
+                        accessibilityRole="button"
+                        accessibilityLabel={`${group.eventTitle}, ${group.date}, ${group.ticketCount} ${group.ticketCount === 1 ? 'ticket' : 'tickets'}`}
+                        accessibilityState={{ expanded: isExpanded }}
+                      >
+                        <View style={styles.groupHeaderText}>
+                          <Text style={[styles.groupTitle, { color: theme.text }]}>
+                            {group.eventTitle}
+                          </Text>
+                          <Text style={[styles.groupDate, { color: theme.icon }]}>
+                            {group.date} · {group.ticketCount}{' '}
+                            {group.ticketCount === 1 ? 'ticket' : 'tickets'}
+                          </Text>
+                        </View>
+                        <Ionicons
+                          name={isExpanded ? 'chevron-up' : 'chevron-down'}
+                          size={20}
+                          color={theme.icon}
+                          accessible={false}
+                        />
+                      </TouchableOpacity>
+                      {isExpanded ? group.tickets.map(renderTicket) : null}
+                    </View>
+                  );
+                })
+              : tickets
+                  .slice()
+                  .sort((a, b) => a.id.localeCompare(b.id))
+                  .map(renderTicket)}
+          </>
         ) : (
           <View style={styles.emptyContainer}>
             <Text style={[styles.emptyText, { color: theme.icon }]}>
@@ -268,6 +332,43 @@ const styles = StyleSheet.create({
     fontSize: 24,
     fontWeight: 'bold',
     marginBottom: 20,
+  },
+  viewToggle: {
+    alignSelf: 'flex-start',
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    marginBottom: 16,
+  },
+  viewToggleText: {
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  eventGroup: {
+    marginBottom: 8,
+  },
+  groupHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    borderWidth: 1,
+    borderRadius: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    marginBottom: 12,
+  },
+  groupHeaderText: {
+    flex: 1,
+    marginRight: 12,
+  },
+  groupTitle: {
+    fontSize: 16,
+    fontWeight: '700',
+  },
+  groupDate: {
+    fontSize: 12,
+    marginTop: 4,
   },
   ticketCard: {
     borderRadius: 12,
