@@ -11641,3 +11641,142 @@ fn test_governance_slippage_change_emits_event() {
     );
     assert_eq!(client.get_slippage(), 150);
 }
+
+// ── Issue #1968: organizers set their own resale royalty ───────────────────
+
+#[soroban_sdk::contract]
+pub struct MockEventRegistryRoyalty;
+
+#[soroban_sdk::contractimpl]
+impl MockEventRegistryRoyalty {
+    pub fn set_organizer(env: Env, event_id: String, organizer: Address) {
+        env.storage().instance().set(&event_id, &organizer);
+    }
+
+    pub fn get_event(env: Env, event_id: String) -> Option<event_registry::EventInfo> {
+        let organizer: Address = env.storage().instance().get(&event_id)?;
+        Some(event_registry::EventInfo {
+            event_id: event_id.clone(),
+            name: String::from_str(&env, "Royalty Event"),
+            organizer_address: organizer.clone(),
+            payment_address: organizer,
+            platform_fee_percent: 500,
+            custom_fee_bps: None,
+            is_active: true,
+            status: event_registry::EventStatus::Active,
+            created_at: 0,
+            metadata_cid: String::from_str(&env, "ipfs://royalty"),
+            max_supply: 0,
+            current_supply: 0,
+            milestone_plan: None,
+            tiers: soroban_sdk::Map::new(&env),
+            refund_deadline: 0,
+            restocking_fee: 0,
+            resale_cap_bps: None,
+            min_sales_target: 0,
+            target_deadline: 0,
+            goal_met: false,
+            banner_cid: None,
+            tags: None,
+            start_time: 0,
+            end_time: 0,
+            accepted_tokens: soroban_sdk::vec![&env],
+            use_global_whitelist: true,
+            referral_rate_bps: 0,
+        })
+    }
+}
+
+fn setup_royalty_test(
+    env: &Env,
+) -> (
+    TicketPaymentContractClient<'static>,
+    Address,
+    Address,
+    Address,
+    String,
+    String,
+) {
+    env.mock_all_auths();
+    let contract_id = env.register(TicketPaymentContract, ());
+    let client = TicketPaymentContractClient::new(env, &contract_id);
+    let admin = Address::generate(env);
+    let usdc_id = env
+        .register_stellar_asset_contract_v2(Address::generate(env))
+        .address();
+    let registry_id = env.register(MockEventRegistryRoyalty, ());
+    client.initialize(&admin, &usdc_id, &Address::generate(env), &registry_id);
+
+    let registry = MockEventRegistryRoyaltyClient::new(env, &registry_id);
+    let organizer_a = Address::generate(env);
+    let organizer_b = Address::generate(env);
+    let event_a = String::from_str(env, "royalty_a");
+    let event_b = String::from_str(env, "royalty_b");
+    registry.set_organizer(&event_a, &organizer_a);
+    registry.set_organizer(&event_b, &organizer_b);
+    (client, admin, organizer_a, organizer_b, event_a, event_b)
+}
+
+fn auth_only(env: &Env, client: &TicketPaymentContractClient, who: &Address, caller: &Address, event_id: &String, bps: u32) {
+    use soroban_sdk::testutils::{MockAuth, MockAuthInvoke};
+    env.set_auths(&[]);
+    env.mock_auths(&[MockAuth {
+        address: who,
+        invoke: &MockAuthInvoke {
+            contract: &client.address,
+            fn_name: "set_resale_royalty_bps",
+            args: (caller.clone(), event_id.clone(), bps).into_val(env),
+            sub_invokes: &[],
+        },
+    }]);
+}
+
+#[test]
+fn test_organizer_sets_own_resale_royalty_and_emits_event() {
+    let env = Env::default();
+    let (client, _admin, organizer_a, _, event_a, _) = setup_royalty_test(&env);
+    auth_only(&env, &client, &organizer_a, &organizer_a, &event_a, 1_000);
+    client.set_resale_royalty_bps(&organizer_a, &event_a, &1_000);
+    assert_eq!(client.get_resale_royalty_bps(&event_a), 1_000);
+
+    let last = env.events().all().last().unwrap();
+    let data: crate::events::ResaleRoyaltyUpdatedEvent = last.2.try_into_val(&env).unwrap();
+    assert_eq!(data.old_bps, 500);
+    assert_eq!(data.new_bps, 1_000);
+    assert_eq!(data.updated_by, organizer_a);
+}
+
+#[test]
+fn test_other_organizer_cannot_set_resale_royalty() {
+    let env = Env::default();
+    let (client, _admin, _organizer_a, organizer_b, event_a, _) = setup_royalty_test(&env);
+    // organizer_b signs, but event_a belongs to organizer_a.
+    auth_only(&env, &client, &organizer_b, &organizer_b, &event_a, 1_000);
+    assert!(client.try_set_resale_royalty_bps(&organizer_b, &event_a, &1_000).is_err());
+    assert_eq!(client.get_resale_royalty_bps(&event_a), 500);
+}
+
+#[test]
+fn test_admin_can_set_resale_royalty() {
+    let env = Env::default();
+    let (client, admin, _, _, _, event_b) = setup_royalty_test(&env);
+    auth_only(&env, &client, &admin, &admin, &event_b, 2_500);
+    client.set_resale_royalty_bps(&admin, &event_b, &2_500);
+    assert_eq!(client.get_resale_royalty_bps(&event_b), 2_500);
+}
+
+#[test]
+fn test_resale_royalty_above_max_rejected() {
+    let env = Env::default();
+    let (client, _admin, organizer_a, _, event_a, _) = setup_royalty_test(&env);
+    let res = client.try_set_resale_royalty_bps(&organizer_a, &event_a, &5_001);
+    assert_eq!(res, Err(Ok(TicketPaymentError::InvalidRoyaltyBps)));
+}
+
+#[test]
+fn test_resale_royalty_unknown_event_not_found() {
+    let env = Env::default();
+    let (client, admin, _, _, _, _) = setup_royalty_test(&env);
+    let res = client.try_set_resale_royalty_bps(&admin, &String::from_str(&env, "nope"), &100);
+    assert_eq!(res, Err(Ok(TicketPaymentError::EventNotFound)));
+}

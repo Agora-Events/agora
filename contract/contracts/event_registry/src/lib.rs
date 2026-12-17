@@ -760,8 +760,18 @@ impl EventRegistry {
     }
 
     /// Retrieves all event IDs for an organizer.
-    /// If the caller is not the organizer, private events are filtered out (Issue #880).
+    ///
+    /// Private events are only included when `caller == organizer` **and** the
+    /// organizer has authorized the call (`require_auth`). Any other caller
+    /// gets only public events and needs no auth (Issues #880, #1967).
+    ///
+    /// Note: this only hides private events from this view. All contract
+    /// storage is public ledger data, so private event ids are still
+    /// discoverable by anyone reading the ledger directly.
     pub fn get_organizer_events(env: Env, organizer: Address, caller: Address) -> Vec<String> {
+        if caller == organizer {
+            caller.require_auth();
+        }
         storage::get_organizer_events(&env, &organizer, &caller)
     }
 

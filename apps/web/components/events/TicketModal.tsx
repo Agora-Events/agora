@@ -16,6 +16,7 @@ import { StellarExplorerLink } from "@/components/stellar/stellar-explorer-link"
 import { parseAndLogError } from "@/lib/stellar/error-parser";
 import { syncTicketPurchase } from "@/lib/api-handler";
 import { PurchaseSuccessAnimation } from "@/components/events/PurchaseSuccessAnimation";
+import { useAuth } from "@/hooks/useAuth";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -71,6 +72,7 @@ function ClockIcon({ size = 24, className }: { size?: number; className?: string
 
 export function TicketModal({ isOpen, onClose, event, initialQuantity }: TicketModalProps) {
   const isSoldOut = event.availableQuantity === 0;
+  const { walletAddress } = useAuth();
 
   const [view, setView] = useState<ModalView>("purchase");
   const [quantity, setQuantity] = useState(initialQuantity);
@@ -181,11 +183,27 @@ export function TicketModal({ isOpen, onClose, event, initialQuantity }: TicketM
     setLiveAnnouncement("Promo code removed.");
   };
 
+  // ── Wallet connection ───────────────────────────────────────────────────
+  // Purchases are signed by and recorded against the connected wallet. With
+  // no wallet connected we send the user to connect one instead of continuing.
+  const promptWalletConnect = () => {
+    toast.info("Connect your Stellar wallet to buy tickets.");
+    setLiveAnnouncement("Connect your Stellar wallet to continue.");
+    if (typeof window !== "undefined") {
+      const returnTo = window.location.pathname + window.location.search;
+      window.location.assign(`/auth?returnTo=${encodeURIComponent(returnTo)}`);
+    }
+  };
+
   // ── Trustline pre-check ─────────────────────────────────────────────────
   const handleProceedToConfirm = async () => {
     if (isFree || activeTab !== "wallet") return;
 
-    const buyerWallet = "GBUYERMOCKADDRESS1234567890STEL";
+    const buyerWallet = walletAddress;
+    if (!buyerWallet) {
+      promptWalletConnect();
+      return;
+    }
     setIsCheckingTrustline(true);
     try {
       const result = await checkUsdcTrustline(buyerWallet);
@@ -203,7 +221,11 @@ export function TicketModal({ isOpen, onClose, event, initialQuantity }: TicketM
 
   // ── Add trustline handler ───────────────────────────────────────────────
   const handleAddTrustline = async () => {
-    const buyerWallet = "GBUYERMOCKADDRESS1234567890STEL";
+    const buyerWallet = walletAddress;
+    if (!buyerWallet) {
+      promptWalletConnect();
+      return;
+    }
     setIsAddingTrustline(true);
     try {
       await addUsdcTrustlineViaFreighter(buyerWallet);
@@ -234,6 +256,10 @@ export function TicketModal({ isOpen, onClose, event, initialQuantity }: TicketM
 
   // ── Purchase handler ────────────────────────────────────────────────────────
   const handleConfirmPurchase = async () => {
+    if (!walletAddress) {
+      promptWalletConnect();
+      return;
+    }
     setIsPurchasing(true);
     try {
       const requestBody: {
@@ -247,7 +273,7 @@ export function TicketModal({ isOpen, onClose, event, initialQuantity }: TicketM
       } = {
         eventId: event.id.toString(),
         quantity: quantity,
-        buyerWallet: "GBUYERMOCKADDRESS1234567890STEL",
+        buyerWallet: walletAddress,
       };
 
       if (appliedDiscount) {
@@ -717,6 +743,8 @@ export function TicketModal({ isOpen, onClose, event, initialQuantity }: TicketM
                               : "Processing purchase"
                         }
                       />
+                    ) : activeTab === "wallet" && !isFree && !walletAddress ? (
+                      <span>Connect wallet to continue</span>
                     ) : (
                       <>
                         <span>Confirm Purchase</span>
