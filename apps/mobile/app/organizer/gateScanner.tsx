@@ -9,6 +9,11 @@
  * Also supports a manual lookup fallback (keyed by order/ticket reference)
  * for damaged or unreadable QR codes. Manual lookups are always verified
  * against the organizer API before admission.
+ *
+ * A per-event scan history is kept on-device so gate staff can review recent
+ * check-ins after the transient result disappears. Entries are explicitly
+ * tagged as server-confirmed or locally queued so a queued scan is never
+ * presented as a confirmed admission.
  */
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
@@ -19,6 +24,7 @@ import {
   SafeAreaView,
   ActivityIndicator,
   TextInput,
+  ScrollView,
 } from 'react-native';
 import { useLocalSearchParams } from 'expo-router';
 import * as Haptics from 'expo-haptics';
@@ -32,6 +38,9 @@ import { organizerApi } from '@/services/organizerApi';
 /** How long the last scan result stays on screen before we re-arm the reader. */
 const RESULT_DISPLAY_MS = 1500;
 
+/** Maximum number of recent scans retained per event on-device. */
+const MAX_HISTORY_ENTRIES = 50;
+
 type ScanState = 'idle' | 'waiting' | 'approved' | 'denied';
 
 /** Distinct outcomes surfaced to the organizer for manual lookups. */
@@ -43,10 +52,32 @@ type VerifiedAttendee = {
   ticketTier?: string | null;
 };
 
+/**
+ * A single scan history entry. Deliberately stores only the minimal fields
+ * needed for gate review (reference, result, time, confirmation source) and
+ * never persists attendee PII.
+ */
+type ScanHistoryEntry = {
+  id: string;
+  reference: string;
+  result: CheckInResult;
+  /** True only when the server explicitly confirmed this scan. */
+  confirmed: boolean;
+  scannedAt: number;
+};
+
 /** Stand-in for real signature/expiry validation against the event roster. */
 function validateTicketToken(token: NfcTicketToken): boolean {
   const ageSeconds = Math.floor(Date.now() / 1000) - token.timestamp;
   return Boolean(token.ticketId) && Boolean(token.signature) && ageSeconds < 60;
+}
+
+function formatScanTime(ts: number): string {
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
 }
 
 export default function GateScannerScreen() {
@@ -62,8 +93,28 @@ export default function GateScannerScreen() {
   const [lookupOutcome, setLookupOutcome] = useState<LookupOutcome | null>(null);
   const [lookupMessage, setLookupMessage] = useState<string | null>(null);
   const [lookupBusy, setLookupBusy] = useState(false);
+  const [history, setHistory] = useState<ScanHistoryEntry[]>([]);
   const meshRef = useRef<BleMeshService | null>(null);
   const lookupInFlightRef = useRef(false);
+
+  // Reset history whenever the selected event changes so entries stay scoped.
+  useEffect(() => {
+    setHistory([]);
+  }, [resolvedEventId]);
+
+  const appendHistory = useCallback(
+    (entry: Omit<ScanHistoryEntry, 'id' | 'scannedAt'>) => {
+      setHistory((prev) => {
+        const next: ScanHistoryEntry = {
+          ...entry,
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          scannedAt: Date.now(),
+        };
+        return [next, ...prev].slice(0, MAX_HISTORY_ENTRIES);
+      });
+    },
+    [],
+  );
 
   // Each organizer device gets a stable-for-session scanner id for gossip attribution.
   useEffect(() => {
@@ -110,6 +161,9 @@ export default function GateScannerScreen() {
 
       meshRef.current?.recordCheckIn(token.ticketId, resolvedGateId, result);
       setLastTicketId(token.ticketId);
+      // NFC taps are validated locally and queued for mesh sync; they are not
+      // server-confirmed until the backend acknowledges them.
+      appendHistory({ reference: token.ticketId, result, confirmed: false });
       setState(result);
       await playFeedback(result);
     } catch (e) {
@@ -119,7 +173,7 @@ export default function GateScannerScreen() {
     } finally {
       setTimeout(() => setState('idle'), RESULT_DISPLAY_MS);
     }
-  }, [playFeedback, resolvedGateId]);
+  }, [appendHistory, playFeedback, resolvedGateId]);
 
   const handleManualLookup = useCallback(async () => {
     const reference = manualRef.trim();
@@ -162,6 +216,12 @@ export default function GateScannerScreen() {
         setVerifiedAttendee(
           attendeeName || ticketTier ? { attendeeName, ticketTier } : null,
         );
+        // Server explicitly confirmed this admission.
+        appendHistory({
+          reference: result.ticketId ?? reference,
+          result: 'approved',
+          confirmed: true,
+        });
         setState('approved');
         await playFeedback('approved');
       } else {
@@ -179,7 +239,7 @@ export default function GateScannerScreen() {
       setLookupBusy(false);
       setTimeout(() => setState('idle'), RESULT_DISPLAY_MS);
     }
-  }, [manualRef, playFeedback, resolvedEventId, resolvedGateId]);
+  }, [appendHistory, manualRef, playFeedback, resolvedEventId, resolvedGateId]);
 
   const pendingCount = meshRef.current?.pendingCount ?? 0;
 
@@ -209,26 +269,179 @@ export default function GateScannerScreen() {
         </View>
       )}
 
-      <Button title="Tap to Scan" onPress={handleScan} disabled={state === 'waiting'} />
+      <View style={styles.historySection}>
+        <Text style={styles.historyTitle}>Recent scans</Text>
+        {history.length === 0 ? (
+          <Text style={styles.historyEmpty}>
+            No scans yet for this event. Confirmed and queued scans will appear here.
+          </Text>
+        ) : (
+          <ScrollView style={styles.historyList}>
+            {history.map((entry) => (
+              <View key={entry.id} style={styles.historyRow}>
+                <View style={styles.historyRowMain}>
+                  <Text style={styles.historyRef}>{entry.reference}</Text>
+                  <Text style={styles.historyTime}>{formatScanTime(entry.scannedAt)}</Text>
+                </View>
+                <View style={styles.historyRowMeta}>
+                  <Text
+                    style={[
+                      styles.historyResult,
+                      entry.result === 'approved'
+                        ? styles.historyResultApproved
+                        : styles.historyResultDenied,
+                    ]}
+                  >
+                    {entry.result === 'approved' ? 'Approved' : 'Denied'}
+                  </Text>
+                  <Text
+                    style={[
+                      styles.historySource,
+                      entry.confirmed
+                        ? styles.historySourceConfirmed
+                        : styles.historySourceQueued,
+                    ]}
+                  >
+                    {entry.confirmed ? 'Server confirmed' : 'Queued (not confirmed)'}
+                  </Text>
+                </View>
+              </View>
+            ))}
+          </ScrollView>
+        )}
+      </View>
+    </SafeAreaView>
+  );
+}
 
-      <View style={styles.manualSection}>
-        <Text style={styles.manualLabel}>Manual ticket lookup</Text>
-        <TextInput
-          style={styles.manualInput}
-          placeholder="Order or ticket reference"
-          placeholderTextColor={Colors.secondaryText}
-          value={manualRef}
-          onChangeText={setManualRef}
-          autoCapitalize="characters"
-          autoCorrect={false}
-          editable={!lookupBusy}
-        />
-        <Button
-          title={lookupBusy ? 'Verifying…' : 'Verify Reference'}
-          onPress={handleManualLookup}
-          disabled={lookupBusy || !resolvedEventId}
-        />
-        {!resolvedEventId && (
-          <Text style={styles.manualHint}>Ev
+function statusLabel(state: ScanState): string {
+  switch (state) {
+    case 'approved':
+      return 'Approved';
+    case 'denied':
+      return 'Denied';
+    case 'waiting':
+      return 'Scanning';
+    default:
+      return 'Ready';
+  }
+}
 
-/* … truncated 2411 chars — edit only what you need near the top … */
+const statusStyles = StyleSheet.create({
+  idle: { backgroundColor: Colors.surface },
+  waiting: { backgroundColor: Colors.surface },
+  approved: { backgroundColor: Colors.success },
+  denied: { backgroundColor: Colors.danger },
+});
+
+const styles = StyleSheet.create({
+  container: {
+    flex: 1,
+    padding: 16,
+    backgroundColor: Colors.background,
+  },
+  title: {
+    fontSize: 22,
+    fontWeight: '700',
+    color: Colors.primaryText,
+  },
+  subtitle: {
+    fontSize: 14,
+    color: Colors.secondaryText,
+    marginBottom: 16,
+  },
+  statusCircle: {
+    alignSelf: 'center',
+    width: 160,
+    height: 160,
+    borderRadius: 80,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginVertical: 16,
+  },
+  statusText: {
+    fontSize: 20,
+    fontWeight: '700',
+    color: Colors.primaryText,
+  },
+  ticketId: {
+    textAlign: 'center',
+    fontSize: 14,
+    color: Colors.secondaryText,
+    marginBottom: 12,
+  },
+  attendeeCard: {
+    padding: 12,
+    borderRadius: 12,
+    backgroundColor: Colors.surface,
+    marginBottom: 12,
+  },
+  attendeeName: {
+    fontSize: 16,
+    fontWeight: '600',
+    color: Colors.primaryText,
+  },
+  attendeeTier: {
+    fontSize: 14,
+    color: Colors.secondaryText,
+  },
+  historySection: {
+    flex: 1,
+    marginTop: 8,
+  },
+  historyTitle: {
+    fontSize: 16,
+    fontWeight: '600',
+    color: Colors.primaryText,
+    marginBottom: 8,
+  },
+  historyEmpty: {
+    fontSize: 14,
+    color: Colors.secondaryText,
+  },
+  historyList: {
+    flex: 1,
+  },
+  historyRow: {
+    paddingVertical: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: Colors.border,
+  },
+  historyRowMain: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+  },
+  historyRef: {
+    fontSize: 15,
+    fontWeight: '600',
+    color: Colors.primaryText,
+  },
+  historyTime: {
+    fontSize: 13,
+    color: Colors.secondaryText,
+  },
+  historyRowMeta: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    marginTop: 4,
+  },
+  historyResult: {
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  historyResultApproved: {
+    color: Colors.success,
+  },
+  historyResultDenied: {
+    color: Colors.danger,
+  },
+  historySource: {
+    fontSize: 12,
+  },
+  historySourceConfirmed: {
+    color: Colors.success,
+  },
+  historySourceQueued: {
+    color: Colors.secondaryText,
+  },
+});
