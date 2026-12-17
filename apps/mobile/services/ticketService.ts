@@ -156,3 +156,63 @@ export async function getCachedAttendeeTickets(): Promise<AttendeeTicket[] | nul
   }
   return null;
 }
+
+// ── Transfer history — Issue #1918 ──────────────────────────────────────────
+
+export type TransferState = 'pending' | 'completed' | 'rejected';
+
+export interface TicketTransfer {
+  id: string;
+  /** Stellar public key or email address of the recipient. */
+  recipient: string;
+  state: TransferState;
+  initiatedAt: string;
+  completedAt: string | null;
+}
+
+/**
+ * Fetches the transfer history for a single ticket from the backend.
+ *
+ * Returns `null` when the backend does not support this endpoint (404) rather
+ * than throwing — the caller must not claim a transfer succeeded when history
+ * is simply unavailable.
+ */
+export async function fetchTransferHistory(
+  ticketId: string
+): Promise<TicketTransfer[] | null> {
+  const token = await AsyncStorage.getItem('auth_token');
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+
+  try {
+    const res = await fetch(apiUrl(`/tickets/${encodeURIComponent(ticketId)}/transfers`), {
+      method: 'GET',
+      headers,
+    });
+
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error(`Transfer history request failed (${res.status})`);
+
+    const body = await res.json();
+    const raw: any[] = Array.isArray(body?.data) ? body.data : Array.isArray(body) ? body : [];
+
+    return raw.map((t) => ({
+      id: String(t.id ?? t.transfer_id ?? ''),
+      recipient: String(t.recipient ?? t.to ?? t.recipient_address ?? ''),
+      state: (['pending', 'completed', 'rejected'].includes(t.state ?? t.status)
+        ? (t.state ?? t.status)
+        : 'pending') as TransferState,
+      initiatedAt: String(t.initiated_at ?? t.created_at ?? ''),
+      completedAt: t.completed_at ? String(t.completed_at) : null,
+    }));
+  } catch (err) {
+    if (err instanceof NetworkError) throw err;
+    if (
+      (err as any)?.name === 'TypeError' ||
+      (err as any)?.message?.includes('fetch')
+    ) {
+      throw new NetworkError('Network request failed. Please check your connection.');
+    }
+    throw err;
+  }
+}

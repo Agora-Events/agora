@@ -36,7 +36,7 @@ import {
   Linking,
   Platform,
 } from 'react-native';
-import { useLocalSearchParams } from 'expo-router';
+import { useLocalSearchParams, useFocusEffect } from 'expo-router';
 import Colors from '@/constants/Colors';
 import Button from '@/components/ui/Button';
 import Input from '@/components/ui/Input';
@@ -48,6 +48,11 @@ import { getTicket, type TicketDetails } from '@/services/paymentsApi';
 import { deriveTicketKeyPair } from '@/lib/crypto';
 import DynamicQrView from '@/components/ticket/DynamicQrView';
 import { createTicketPass, type TicketPassPlatform } from '@/services/ticketPasses';
+import {
+  fetchTransferHistory,
+  type TicketTransfer,
+  type TransferState,
+} from '@/services/ticketService';
 
 function formatTicketDate(value: string | null): string {
   if (!value) return 'Date unavailable';
@@ -94,6 +99,39 @@ export default function TicketDetailsScreen() {
   const [walletPassError, setWalletPassError] = useState<string | null>(null);
 
   const biometric = useBiometricAuth();
+
+  // ── Transfer history state — Issue #1918 ─────────────────────────────────
+  const [transfers, setTransfers] = useState<TicketTransfer[] | null>(null);
+  const [transfersLoading, setTransfersLoading] = useState(false);
+  const [transfersUnavailable, setTransfersUnavailable] = useState(false);
+
+  const loadTransferHistory = useCallback(async () => {
+    if (!ticketId) return;
+    setTransfersLoading(true);
+    try {
+      const history = await fetchTransferHistory(ticketId);
+      // null means the endpoint is not available yet — display nothing rather
+      // than implying a transfer succeeded or erroring the whole screen.
+      if (history === null) {
+        setTransfersUnavailable(true);
+      } else {
+        setTransfers(history);
+        setTransfersUnavailable(false);
+      }
+    } catch {
+      // Network failure — leave existing state; the ticket detail is still usable.
+    } finally {
+      setTransfersLoading(false);
+    }
+  }, [ticketId]);
+
+  // Reload history each time the screen comes into focus so a just-initiated
+  // transfer appears as pending without requiring a manual refresh.
+  useFocusEffect(
+    useCallback(() => {
+      void loadTransferHistory();
+    }, [loadTransferHistory])
+  );
 
   useEffect(() => {
     let isCurrent = true;
@@ -262,6 +300,7 @@ export default function TicketDetailsScreen() {
       setTicketStatus('Transferred');
       setTransferModalOpen(false);
       Alert.alert('Success', 'Ticket successfully transferred!');
+      void loadTransferHistory();
     } catch (error: any) {
       Alert.alert('Transfer Failed', error?.message || 'Unknown error occurred.');
     } finally {
@@ -501,6 +540,53 @@ export default function TicketDetailsScreen() {
           accessibilityState={{ disabled: ticketStatus !== 'Active' }}
           style={styles.actionButton}
         />
+      </View>
+
+      {/* ── Transfer history — Issue #1918 ──────────────────────────────── */}
+      <View style={styles.transferSection}>
+        <Text style={styles.sectionTitle}>Transfer History</Text>
+        {transfersLoading ? (
+          <ActivityIndicator size="small" color={Colors.primaryYellow} accessible={false} />
+        ) : transfersUnavailable ? (
+          <Text style={styles.transferUnavailable}>
+            Transfer history is not available for this ticket yet.
+          </Text>
+        ) : !transfers || transfers.length === 0 ? (
+          <Text style={styles.transferEmpty}>No transfers on record.</Text>
+        ) : (
+          transfers.map((transfer) => (
+            <View key={transfer.id} style={styles.transferRow}>
+              <View style={styles.transferRowBody}>
+                <Text style={styles.transferRecipient} numberOfLines={1}>
+                  To: {transfer.recipient || 'Unknown recipient'}
+                </Text>
+                {transfer.initiatedAt ? (
+                  <Text style={styles.transferDate}>
+                    Initiated: {new Date(transfer.initiatedAt).toLocaleString()}
+                  </Text>
+                ) : null}
+                {transfer.completedAt ? (
+                  <Text style={styles.transferDate}>
+                    Completed: {new Date(transfer.completedAt).toLocaleString()}
+                  </Text>
+                ) : null}
+              </View>
+              <View style={[
+                styles.transferStateBadge,
+                transfer.state === 'completed' && styles.transferStateCompleted,
+                transfer.state === 'rejected' && styles.transferStateRejected,
+              ]}>
+                <Text style={styles.transferStateText}>
+                  {transfer.state === 'completed'
+                    ? 'Completed'
+                    : transfer.state === 'rejected'
+                    ? 'Rejected'
+                    : 'Pending'}
+                </Text>
+              </View>
+            </View>
+          ))
+        )}
       </View>
 
       {/* Transfer Modal */}
@@ -808,5 +894,65 @@ const styles = StyleSheet.create({
     color: Colors.secondaryText,
     fontSize: 13,
     textDecorationLine: 'underline',
+  },
+  // ── Transfer history — Issue #1918 ────────────────────────────────────────
+  transferSection: {
+    marginTop: 8,
+    marginBottom: 24,
+  },
+  transferRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#1E1E20',
+    borderRadius: 10,
+    padding: 12,
+    marginBottom: 8,
+    borderWidth: 1,
+    borderColor: '#2C2C2E',
+  },
+  transferRowBody: {
+    flex: 1,
+    marginRight: 10,
+  },
+  transferRecipient: {
+    fontSize: 13,
+    color: Colors.primaryText,
+    fontFamily: 'SpaceMono',
+    marginBottom: 3,
+  },
+  transferDate: {
+    fontSize: 11,
+    color: Colors.secondaryText,
+    marginBottom: 1,
+  },
+  transferStateBadge: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 4,
+    backgroundColor: '#FF950022',
+    borderWidth: 1,
+    borderColor: '#FF950055',
+  },
+  transferStateCompleted: {
+    backgroundColor: '#34C75922',
+    borderColor: '#34C75944',
+  },
+  transferStateRejected: {
+    backgroundColor: '#FF3B3022',
+    borderColor: '#FF3B3055',
+  },
+  transferStateText: {
+    fontSize: 10,
+    fontWeight: 'bold',
+    color: Colors.primaryText,
+  },
+  transferEmpty: {
+    fontSize: 13,
+    color: Colors.secondaryText,
+  },
+  transferUnavailable: {
+    fontSize: 13,
+    color: Colors.secondaryText,
+    fontStyle: 'italic',
   },
 });
