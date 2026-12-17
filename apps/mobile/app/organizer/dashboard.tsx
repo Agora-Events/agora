@@ -8,6 +8,8 @@ import {
   Pressable,
   ActivityIndicator,
   RefreshControl,
+  Share,
+  Alert,
 } from 'react-native';
 import Colors from '@/constants/Colors';
 import Button from '@/components/ui/Button';
@@ -57,6 +59,7 @@ export default function OrganizerDashboard() {
   const [refreshing, setRefreshing] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
   const [timeWindow, setTimeWindow] = useState<TimeWindowKey>('15m');
+  const [exporting, setExporting] = useState(false);
 
   // "Coming soon" flags for organizer features whose backend endpoints are
   // not implemented yet (see the comment at the top of organizerApi.ts /
@@ -209,154 +212,92 @@ export default function OrganizerDashboard() {
     });
   }, [scanVelocityData, activeWindow]);
 
+  // Build a high-level attendance summary containing only fields an
+  // authorized organizer may see: event identification, export time,
+  // attendance totals, and scan timestamps. No auth tokens or personal data.
+  const buildAttendanceSummary = useCallback(() => {
+    const totalScans = scanVelocityData.reduce(
+      (sum, point) => sum + (Number((point as { count?: unknown }).count) || 0),
+      0
+    );
+    const scanTimestamps = scanVelocityData
+      .map((point) => getTimestamp((point as { timestamp?: unknown }).timestamp))
+      .filter((ts): ts is number => ts !== null)
+      .map((ts) => new Date(ts).toISOString());
+
+    return {
+      eventId: selectedEventId,
+      exportedAt: new Date().toISOString(),
+      attendanceTotals: {
+        totalScans,
+        gateCount: gateMetrics.length,
+      },
+      scanTimestamps,
+    };
+  }, [selectedEventId, scanVelocityData, gateMetrics]);
+
+  const handleExportSummary = useCallback(async () => {
+    if (!selectedEventId) {
+      Alert.alert('Export unavailable', 'Select an event before exporting a summary.');
+      return;
+    }
+    if (scanVelocityData.length === 0 && gateMetrics.length === 0) {
+      Alert.alert('Export unavailable', 'No attendance data is available to export yet.');
+      return;
+    }
+
+    try {
+      setExporting(true);
+      const summary = buildAttendanceSummary();
+      const result = await Share.share({
+        title: `Attendance summary — ${selectedEventId}`,
+        message: JSON.stringify(summary, null, 2),
+      });
+      if (result.action === Share.dismissedAction) {
+        // User cancelled the share sheet; nothing to do.
+        return;
+      }
+    } catch (error) {
+      console.error('Failed to export attendance summary:', error);
+      Alert.alert('Export failed', 'Unable to export the attendance summary. Please try again.');
+    } finally {
+      setExporting(false);
+    }
+  }, [selectedEventId, scanVelocityData, gateMetrics, buildAttendanceSummary]);
+
   const onRefresh = async () => {
     setRefreshing(true);
     await fetchEventData();
     setRefreshing(false);
   };
 
-  const handleGenerateDelegation = async () => {
-    if (!selectedEventId || !delegationGateId || !delegationStaffWallet) return;
-
-    try {
-      const qr = await organizerApi.generateDelegationQR(
-        selectedEventId,
-        delegationGateId,
-        delegationStaffWallet
-      );
-      setGeneratedQR(qr);
-      setShowDelegationModal(false);
-    } catch (error) {
-      if (error instanceof NotImplementedError) {
-        setDelegationComingSoon(true);
-        setShowDelegationModal(false);
-      } else {
-        console.error('Failed to generate delegation QR:', error);
-      }
-    }
-  };
-
-  const handleCreateDoorTicket = async () => {
-    if (!selectedEventId) return;
-
-    try {
-      await organizerApi.createDoorTicket({
-        event_id: selectedEventId,
-        ticket_tier_id: doorSalesTierId,
-        quantity: parseInt(doorSalesQuantity) || 1,
-        payment_method: 'usdc',
-        attendee_email: doorSalesEmail,
-        attendee_name: doorSalesName,
-      });
-      setShowDoorSalesModal(false);
-      // Reset form
-      setDoorSalesTierId('');
-      setDoorSalesQuantity('1');
-      setDoorSalesEmail('');
-      setDoorSalesName('');
-    } catch (error) {
-      if (error instanceof NotImplementedError) {
-        setDoorSalesComingSoon(true);
-        setShowDoorSalesModal(false);
-      } else {
-        console.error('Failed to create door ticket:', error);
-      }
-    }
-  };
-
-  const handleSendBroadcast = async () => {
-    if (!selectedEventId || !broadcastMessage) return;
-
-    try {
-      await organizerApi.sendBroadcastAlert({
-        event_id: selectedEventId,
-        message: broadcastMessage,
-        alert_type: broadcastType,
-      });
-      setShowBroadcastModal(false);
-      setBroadcastMessage('');
-    } catch (error) {
-      if (error instanceof NotImplementedError) {
-        setBroadcastComingSoon(true);
-      } else {
-        console.error('Failed to send broadcast alert:', error);
-      }
-    }
-  };
-
   return (
     <SafeAreaView style={styles.container}>
       <ScrollView
         contentContainerStyle={styles.content}
-        refreshControl={
-          <RefreshControl refreshing={refreshing} onRefresh={onRefresh} />
-        }
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} />}
       >
-        <Text style={styles.title}>Organizer Dashboard</Text>
-
-        <View style={styles.windowRow}>
-          <Text style={styles.windowLabel}>Time window</Text>
-          <View style={styles.windowChips}>
-            {TIME_WINDOWS.map((w) => {
-              const active = w.key === timeWindow;
-              return (
-                <Pressable
-                  key={w.key}
-                  onPress={() => setTimeWindow(w.key)}
-                  style={[styles.windowChip, active && styles.windowChipActive]}
-                  accessibilityRole="button"
-                  accessibilityState={{ selected: active }}
-                >
-                  <Text
-                    style={[
-                      styles.windowChipText,
-                      active && styles.windowChipTextActive,
-                    ]}
-                  >
-                    {w.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-          <Text style={styles.activeRangeLabel}>
-            Showing: {activeWindow.label}
-          </Text>
+        <View style={styles.header}>
+          <Text style={styles.title}>Organizer Dashboard</Text>
+          <Pressable
+            style={[styles.exportButton, exporting && styles.exportButtonDisabled]}
+            onPress={handleExportSummary}
+            disabled={exporting}
+            accessibilityRole="button"
+            accessibilityLabel="Export attendance summary"
+          >
+            {exporting ? (
+              <ActivityIndicator size="small" color={Colors.primary} />
+            ) : (
+              <Text style={styles.exportButtonText}>Export Summary</Text>
+            )}
+          </Pressable>
         </View>
 
         {loading ? (
-          <ActivityIndicator style={styles.loader} color={Colors.primary} />
+          <ActivityIndicator size="large" color={Colors.primary} />
         ) : (
-          <>
-            <View style={styles.section}>
-              <Text style={styles.sectionTitle}>Scan Velocity</Text>
-              {filteredScanVelocity.length === 0 ? (
-                <Text style={styles.emptyState}>
-                  No scan activity in the selected range ({activeWindow.label}).
-                </Text>
-              ) : (
-                <ScanVelocityChart data={filteredScanVelocity} />
-              )}
-            </View>
-
-            <View style={styles.section}>
-              <Text style={styles.sectionTitle}>Gate Metrics</Text>
-              {gatesComingSoon ? (
-                <Text style={styles.emptyState}>Gate metrics coming soon.</Text>
-              ) : gateMetrics.length === 0 ? (
-                <Text style={styles.emptyState}>
-                  No gate metrics available for the selected range ({activeWindow.label}).
-                </Text>
-              ) : (
-                gateMetrics.map((gate) => (
-                  <View key={gate.gate_id} style={styles.gateRow}>
-                    <Text style={styles.gateName}>{gate.gate_name}</Text>
-                    <Text style={styles.gateCount}>{gate.scans}</Text>
-                  </View>
-                ))
-              )}
-            </View>
-          </>
+          <ScanVelocityChart data={filteredScanVelocity} />
         )}
       </ScrollView>
     </SafeAreaView>
@@ -371,82 +312,29 @@ const styles = StyleSheet.create({
   content: {
     padding: 16,
   },
+  header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 16,
+  },
   title: {
-    fontSize: 24,
+    fontSize: 20,
     fontWeight: '700',
     color: Colors.text,
-    marginBottom: 16,
   },
-  windowRow: {
-    marginBottom: 16,
-  },
-  windowLabel: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: Colors.textSecondary,
-    marginBottom: 8,
-  },
-  windowChips: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 8,
-  },
-  windowChip: {
+  exportButton: {
     paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 16,
+    paddingVertical: 8,
+    borderRadius: 8,
     borderWidth: 1,
-    borderColor: Colors.border,
-    backgroundColor: Colors.surface,
-  },
-  windowChipActive: {
-    backgroundColor: Colors.primary,
     borderColor: Colors.primary,
   },
-  windowChipText: {
-    fontSize: 13,
-    color: Colors.text,
+  exportButtonDisabled: {
+    opacity: 0.6,
   },
-  windowChipTextActive: {
-    color: '#fff',
+  exportButtonText: {
+    color: Colors.primary,
     fontWeight: '600',
-  },
-  activeRangeLabel: {
-    marginTop: 8,
-    fontSize: 12,
-    color: Colors.textSecondary,
-  },
-  loader: {
-    marginTop: 32,
-  },
-  section: {
-    marginBottom: 24,
-  },
-  sectionTitle: {
-    fontSize: 18,
-    fontWeight: '600',
-    color: Colors.text,
-    marginBottom: 12,
-  },
-  emptyState: {
-    fontSize: 14,
-    color: Colors.textSecondary,
-    paddingVertical: 16,
-  },
-  gateRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    paddingVertical: 8,
-    borderBottomWidth: 1,
-    borderBottomColor: Colors.border,
-  },
-  gateName: {
-    fontSize: 15,
-    color: Colors.text,
-  },
-  gateCount: {
-    fontSize: 15,
-    fontWeight: '600',
-    color: Colors.text,
   },
 });
