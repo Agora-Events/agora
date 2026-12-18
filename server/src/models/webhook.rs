@@ -24,6 +24,9 @@ pub struct WebhookEndpoint {
     pub id: Uuid,
     pub organizer_id: Uuid,
     pub url: String,
+    /// HMAC signing secret. Never serialised: the only response that carries a
+    /// secret is `POST /api/v1/webhooks/:id/rotate-secret`, exactly once.
+    #[serde(skip_serializing)]
     pub secret: String,
     pub events: Vec<String>,
     pub is_active: bool,
@@ -67,17 +70,24 @@ pub const MAX_WEBHOOK_URL_LEN: usize = 2048;
 /// Maximum secret length.
 pub const MAX_WEBHOOK_SECRET_LEN: usize = 512;
 
+/// Validates a webhook signing secret. Shared by create and rotate so both
+/// paths accept exactly the same secrets.
+pub fn validate_webhook_secret(secret: &str) -> Result<(), String> {
+    if secret.trim().is_empty() || secret.len() > MAX_WEBHOOK_SECRET_LEN {
+        return Err(format!(
+            "secret must be between 1 and {MAX_WEBHOOK_SECRET_LEN} characters"
+        ));
+    }
+    Ok(())
+}
+
 /// Validates a create-webhook request, deduplicating and normalising events.
 pub fn validate_create_webhook(req: &CreateWebhookRequest) -> Result<Vec<String>, String> {
     let url = req.url.trim();
     if url.is_empty() || !url.starts_with("https://") || url.len() > MAX_WEBHOOK_URL_LEN {
         return Err("url must be a valid HTTPS URL".to_string());
     }
-    if req.secret.trim().is_empty() || req.secret.len() > MAX_WEBHOOK_SECRET_LEN {
-        return Err(format!(
-            "secret must be between 1 and {MAX_WEBHOOK_SECRET_LEN} characters"
-        ));
-    }
+    validate_webhook_secret(&req.secret)?;
     if req.events.is_empty() {
         return Err("at least one event must be subscribed".to_string());
     }

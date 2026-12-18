@@ -372,6 +372,10 @@ pub async fn create_routes(
                 .get(crate::handlers::webhooks::list_webhooks),
         )
         .route("/:id", delete(crate::handlers::webhooks::delete_webhook))
+        .route(
+            "/:id/rotate-secret",
+            post(crate::handlers::webhooks::rotate_webhook_secret),
+        )
         .with_state(webhook_state);
 
     // Event routes with Redis caching
