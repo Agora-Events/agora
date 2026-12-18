@@ -75,4 +75,6 @@ pub enum DataKey {
     TotalProSubscriptions,
     /// Accepted payment token (e.g., USDC)
     PaymentToken,
+    /// Admin proposed via `propose_admin`, awaiting `accept_admin`
+    PendingAdmin,
 }

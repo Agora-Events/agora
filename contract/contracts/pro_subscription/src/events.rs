@@ -22,7 +22,7 @@ pub enum ProSubscriptionEvent {
     ProMemberAdded,
     /// Organizer removed from the pro members list
     ProMemberRemoved,
-    /// Contract admin updated
+    /// Contract admin updated (emitted when a proposed admin accepts)
     AdminUpdated,
     /// Platform wallet updated
     PlatformWalletUpdated,
@@ -30,6 +30,36 @@ pub enum ProSubscriptionEvent {
     PaymentTokenUpdated,
     /// Contract WASM upgraded
     ContractUpgraded,
+    /// New admin proposed (two-step transfer, step 1)
+    AdminProposed,
+    /// Pending admin proposal cancelled by the current admin
+    AdminProposalCancelled,
+}
+
+/// Emitted when the current admin proposes a new admin
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminProposedEvent {
+    /// The current admin making the proposal
+    pub current_admin: Address,
+    /// The proposed admin, who must call `accept_admin`
+    pub proposed_admin: Address,
+    /// A previously pending proposal replaced by this one, if any
+    pub replaced: Option<Address>,
+    /// Ledger timestamp of the proposal
+    pub timestamp: u64,
+}
+
+/// Emitted when the current admin cancels a pending proposal
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminProposalCancelledEvent {
+    /// The current admin who cancelled
+    pub current_admin: Address,
+    /// The proposed admin whose proposal was cancelled
+    pub cancelled_admin: Address,
+    /// Ledger timestamp of the cancellation
+    pub timestamp: u64,
 }
 
 /// Emitted when the contract is initialized
@@ -144,7 +174,7 @@ pub struct AdminUpdatedEvent {
     pub old_admin: Address,
     /// The new admin address
     pub new_admin: Address,
-    /// The address that performed the update (the previous admin)
+    /// The admin who authorized the handover (the previous admin, who proposed it)
     pub updated_by: Address,
     /// Ledger timestamp of the update
     pub timestamp: u64,

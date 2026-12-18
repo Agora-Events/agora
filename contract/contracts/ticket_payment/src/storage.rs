@@ -476,6 +476,54 @@ pub fn add_payment_to_buyer_index(env: &Env, buyer_address: Address, payment_id:
         .set(&DataKey::BuyerPayment(buyer_address, payment_id), &true);
 }
 
+/// Returns up to `limit` payment ids for `buyer_address`, starting at the
+/// zero-based position `start` of the same ordering `get_buyer_payments` uses.
+///
+/// Shards are walked in order and the walk stops as soon as the page is full,
+/// so shards after the page are never read. Shard lengths are taken from the
+/// stored shard rather than assumed to be `SHARD_SIZE`, because
+/// `remove_payment_from_buyer_index` can leave a shard partially filled; this
+/// keeps the result an exact slice of `get_buyer_payments`.
+pub fn get_buyer_payments_page(
+    env: &Env,
+    buyer_address: Address,
+    start: u32,
+    limit: u32,
+) -> Vec<String> {
+    let mut page = vec![env];
+    let count = get_buyer_payment_count(env, buyer_address.clone());
+    if count == 0 || limit == 0 || start >= count {
+        return page;
+    }
+
+    let end = start.saturating_add(limit);
+    let num_shards = count.div_ceil(SHARD_SIZE);
+    let mut position: u32 = 0;
+    for i in 0..num_shards {
+        if position >= end {
+            break;
+        }
+        let shard: Vec<String> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::BuyerPaymentShard(buyer_address.clone(), i))
+            .unwrap_or_else(|| vec![env]);
+        let len = shard.len();
+        let shard_end = position.saturating_add(len);
+        if shard_end <= start {
+            position = shard_end;
+            continue;
+        }
+        let from = start.saturating_sub(position);
+        let to = core::cmp::min(len, end - position);
+        for j in from..to {
+            page.push_back(shard.get_unchecked(j));
+        }
+        position = shard_end;
+    }
+    page
+}
+
 pub fn remove_payment_from_buyer_index(env: &Env, buyer_address: Address, payment_id: String) {
     // Note: Removal from sharded lists is GAS-INTENSIVE as it requires finding the shard.
     // However, we maintain it for correctness of transfer_ticket.
@@ -1049,6 +1097,14 @@ pub fn get_discount_code(env: &Env, event_id: &String, code: &String) -> Option<
     env.storage()
         .persistent()
         .get(&DataKey::DiscountCode(event_id.clone(), code.clone()))
+}
+
+/// Remove a per-event discount code. A missing entry reads exactly like an
+/// unknown code on the purchase path (`InvalidDiscountCode`).
+pub fn remove_discount_code(env: &Env, event_id: &String, code: &String) {
+    env.storage()
+        .persistent()
+        .remove(&DataKey::DiscountCode(event_id.clone(), code.clone()));
 }
 
 // ── Affiliate commission rates ────────────────────────────────────────────────

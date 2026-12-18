@@ -1,7 +1,10 @@
 use super::contract::ProSubscriptionContract;
 use super::types::Subscription;
 use crate::error::ProSubscriptionError;
-use crate::events::{AdminUpdatedEvent, PriceUpdatedEvent, ProSubscriptionEvent};
+use crate::events::{
+    AdminProposalCancelledEvent, AdminProposedEvent, AdminUpdatedEvent, PriceUpdatedEvent,
+    ProSubscriptionEvent,
+};
 use crate::types::{SubscriptionTier, MAX_SUBSCRIPTION_MONTHS, SECONDS_PER_MONTH};
 use crate::ProSubscriptionContractClient;
 use soroban_sdk::testutils::{Address as _, Events, Ledger, LedgerInfo, MockAuth, MockAuthInvoke};
@@ -700,6 +703,9 @@ fn test_admin_updated_event_payload() {
     let new_admin = Address::generate(&env);
 
     client.update_admin(&new_admin);
+    // update_admin is now step 1 of the two-step transfer (#1966).
+    assert_eq!(client.get_admin(), Some(admin.clone()));
+    client.accept_admin();
 
     let events = env.events().all();
     let (_, topics, data) = events.last().unwrap();
@@ -1381,6 +1387,7 @@ fn test_issue_876_admin_update_admin() {
     let new_admin = Address::generate(&env);
 
     client.update_admin(&new_admin);
+    client.accept_admin();
     assert_eq!(client.get_admin(), Some(new_admin));
 }
 
@@ -1595,4 +1602,151 @@ fn test_get_pro_members_page_limit_clamped_to_max() {
 
     let page = client.get_pro_members_page(&0u32, &u32::MAX);
     assert_eq!(page.len(), crate::types::MAX_PAGE_SIZE);
+}
+
+// ── Issue #1966: two-step admin transfer ─────────────────────────────────────
+
+#[test]
+fn test_propose_then_accept_admin() {
+    let (env, client, admin, _platform_wallet, _usdc) = setup();
+    let new_admin = Address::generate(&env);
+
+    client.propose_admin(&new_admin);
+    let (_, topics, data) = env.events().all().last().unwrap();
+    let topic: ProSubscriptionEvent = topics.get(0).unwrap().into_val(&env);
+    assert_eq!(topic, ProSubscriptionEvent::AdminProposed);
+    let payload: AdminProposedEvent = data.into_val(&env);
+    assert_eq!(payload.current_admin, admin);
+    assert_eq!(payload.proposed_admin, new_admin);
+    assert_eq!(payload.replaced, None);
+
+    // Admin does not change until the proposal is accepted.
+    assert_eq!(client.get_admin(), Some(admin.clone()));
+    assert_eq!(client.get_pending_admin(), Some(new_admin.clone()));
+
+    client.accept_admin();
+    assert_eq!(client.get_admin(), Some(new_admin.clone()));
+    assert_eq!(client.get_pending_admin(), None);
+
+    let (_, topics, data) = env.events().all().last().unwrap();
+    let topic: ProSubscriptionEvent = topics.get(0).unwrap().into_val(&env);
+    assert_eq!(topic, ProSubscriptionEvent::AdminUpdated);
+    let payload: AdminUpdatedEvent = data.into_val(&env);
+    assert_eq!(payload.old_admin, admin);
+    assert_eq!(payload.new_admin, new_admin);
+
+    // Proposal is consumed.
+    assert_eq!(
+        client.try_accept_admin(),
+        Err(Ok(ProSubscriptionError::NoPendingAdmin))
+    );
+}
+
+#[test]
+fn test_accept_admin_by_wrong_address_fails() {
+    let (env, client, contract_id, admin, _platform_wallet, _usdc) = setup_without_auth_mock();
+    let new_admin = Address::generate(&env);
+    let attacker = Address::generate(&env);
+
+    env.mock_auths(&[MockAuth {
+        address: &admin,
+        invoke: &MockAuthInvoke {
+            contract: &contract_id,
+            fn_name: "propose_admin",
+            args: (&new_admin,).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    client.propose_admin(&new_admin);
+
+    // Only the attacker signs accept_admin; the pending admin's auth is missing.
+    env.mock_auths(&[MockAuth {
+        address: &attacker,
+        invoke: &MockAuthInvoke {
+            contract: &contract_id,
+            fn_name: "accept_admin",
+            args: ().into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.accept_admin();
+    }));
+    assert!(result.is_err(), "accept_admin must require the pending admin's auth");
+    assert_eq!(client.get_admin(), Some(admin));
+    assert_eq!(client.get_pending_admin(), Some(new_admin));
+}
+
+#[test]
+fn test_cancel_admin_proposal() {
+    let (env, client, admin, _platform_wallet, _usdc) = setup();
+    let new_admin = Address::generate(&env);
+
+    assert_eq!(
+        client.try_cancel_admin_proposal(),
+        Err(Ok(ProSubscriptionError::NoPendingAdmin))
+    );
+
+    client.propose_admin(&new_admin);
+    client.cancel_admin_proposal();
+
+    let (_, topics, data) = env.events().all().last().unwrap();
+    let topic: ProSubscriptionEvent = topics.get(0).unwrap().into_val(&env);
+    assert_eq!(topic, ProSubscriptionEvent::AdminProposalCancelled);
+    let payload: AdminProposalCancelledEvent = data.into_val(&env);
+    assert_eq!(payload.current_admin, admin);
+    assert_eq!(payload.cancelled_admin, new_admin);
+
+    assert_eq!(client.get_pending_admin(), None);
+    assert_eq!(
+        client.try_accept_admin(),
+        Err(Ok(ProSubscriptionError::NoPendingAdmin))
+    );
+    assert_eq!(client.get_admin(), Some(admin));
+}
+
+#[test]
+fn test_propose_admin_while_pending_replaces_proposal() {
+    let (env, client, contract_id, admin, _platform_wallet, _usdc) = setup_without_auth_mock();
+    let typo_admin = Address::generate(&env);
+    let real_admin = Address::generate(&env);
+
+    env.mock_all_auths();
+    client.propose_admin(&typo_admin);
+    client.propose_admin(&real_admin);
+
+    let (_, _, data) = env.events().all().last().unwrap();
+    let payload: AdminProposedEvent = data.into_val(&env);
+    assert_eq!(payload.replaced, Some(typo_admin.clone()));
+    assert_eq!(client.get_pending_admin(), Some(real_admin.clone()));
+
+    // The replaced address can no longer accept.
+    env.mock_auths(&[MockAuth {
+        address: &typo_admin,
+        invoke: &MockAuthInvoke {
+            contract: &contract_id,
+            fn_name: "accept_admin",
+            args: ().into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.accept_admin();
+    }));
+    assert!(result.is_err());
+    assert_eq!(client.get_admin(), Some(admin));
+
+    env.mock_all_auths();
+    client.accept_admin();
+    assert_eq!(client.get_admin(), Some(real_admin));
+}
+
+#[test]
+fn test_propose_admin_same_address_returns_error() {
+    let (_env, client, admin, _platform_wallet, _usdc) = setup();
+    assert_eq!(
+        client.try_propose_admin(&admin),
+        Err(Ok(ProSubscriptionError::SameAdmin))
+    );
+    assert_eq!(client.get_pending_admin(), None);
 }

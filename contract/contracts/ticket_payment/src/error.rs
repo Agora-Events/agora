@@ -139,6 +139,9 @@ pub enum TicketPaymentError {
     InvalidDiscountPercent = 69,
     /// Returned when a discount code is created with `max_uses` set to zero.
     InvalidDiscountMaxUses = 70,
+    /// Returned when the caller is neither the platform admin nor the organizer
+    /// of the event a discount code belongs to.
+    NotEventOrganizer = 71,
 }
 
 impl From<TicketPaymentError> for soroban_sdk::Error {
@@ -225,6 +228,7 @@ impl From<soroban_sdk::Error> for TicketPaymentError {
             68 => TicketPaymentError::WalletLimitExceeded,
             69 => TicketPaymentError::InvalidDiscountPercent,
             70 => TicketPaymentError::InvalidDiscountMaxUses,
+            71 => TicketPaymentError::NotEventOrganizer,
             _ => TicketPaymentError::ArithmeticError,
         }
     }
