@@ -1,126 +1,374 @@
-import React, { useState, useCallback } from 'react';
-import { View, Text, ScrollView, StyleSheet, RefreshControl } from 'react-native';
+import React, { useState, useCallback, useEffect } from 'react';
+import {
+  View,
+  Text,
+  ScrollView,
+  StyleSheet,
+  RefreshControl,
+  TouchableOpacity,
+  ActivityIndicator,
+} from 'react-native';
+import { useRouter } from 'expo-router';
+import NetInfo, { NetInfoState } from '@react-native-community/netinfo';
+import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '@/hooks/useTheme';
-import Colors from '@/constants/Colors';
-
-interface TicketItem {
-  id: string;
-  eventTitle: string;
-  date: string;
-  seat: string;
-  txHash: string;
-}
-
-const MOCK_TICKETS: TicketItem[] = [
-  {
-    id: 'T-1004',
-    eventTitle: 'Stellar Meridian 2026',
-    date: 'Oct 15, 2026',
-    seat: 'General Admission',
-    txHash: '0x3f...b82d',
-  },
-];
+import {
+  AttendeeTicket,
+  FALLBACK_TICKETS,
+  fetchAttendeeTickets,
+  getCachedAttendeeTickets,
+  groupTicketsByEvent,
+} from '@/services/ticketService';
 
 export default function TicketsScreen() {
   const { theme, palette } = useTheme();
+  const router = useRouter();
+  const [tickets, setTickets] = useState<AttendeeTicket[]>(FALLBACK_TICKETS);
+  const [groupedView, setGroupedView] = useState(true);
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [refreshing, setRefreshing] = useState(false);
+  const [isRetrying, setIsRetrying] = useState(false);
+  const [networkError, setNetworkError] = useState<string | null>(null);
 
-  const onRefresh = useCallback(async () => {
-    setRefreshing(true);
+  const loadTickets = useCallback(async (isRefresh = false) => {
+    if (isRefresh) {
+      setRefreshing(true);
+    }
     try {
-      // TODO: replace with real ticket refetch when the data layer is wired up
-      await new Promise<void>((resolve) => setTimeout(resolve, 800));
+      const fetchedTickets = await fetchAttendeeTickets();
+      setTickets(fetchedTickets);
+      setNetworkError(null);
+    } catch (err: unknown) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : 'Unable to refresh tickets. Please check your network connection.';
+      setNetworkError(message);
+
+      // Attempt to preserve previously cached tickets on error
+      const cached = await getCachedAttendeeTickets();
+      if (cached && cached.length > 0) {
+        setTickets(cached);
+      }
     } finally {
-      setRefreshing(false);
+      if (isRefresh) {
+        setRefreshing(false);
+      }
     }
   }, []);
 
-  return (
-    <ScrollView
-      style={{ flex: 1, backgroundColor: theme.background }}
-      contentContainerStyle={styles.content}
-      refreshControl={
-        <RefreshControl
-          refreshing={refreshing}
-          onRefresh={onRefresh}
-          tintColor={Colors.palette.primaryYellow}
-          colors={[Colors.palette.primaryYellow]}
-        />
+  useEffect(() => {
+    // Initial fetch on mount
+    void loadTickets(false);
+
+    // Subscribe to network connectivity changes
+    const unsubscribe = NetInfo.addEventListener((state: NetInfoState) => {
+      const isOffline = state.isConnected === false || state.isInternetReachable === false;
+      if (isOffline) {
+        setNetworkError('You are currently offline. Check your network connection.');
+      } else if (state.isConnected === true && state.isInternetReachable !== false) {
+        // Auto-clear network error if connectivity is restored
+        setNetworkError(null);
       }
+    });
+
+    return () => {
+      unsubscribe();
+    };
+  }, [loadTickets]);
+
+  const onRefresh = useCallback(async () => {
+    await loadTickets(true);
+  }, [loadTickets]);
+
+  const handleRetry = useCallback(async () => {
+    setIsRetrying(true);
+    try {
+      await loadTickets(false);
+    } finally {
+      setIsRetrying(false);
+    }
+  }, [loadTickets]);
+
+  const ticketGroups = groupTicketsByEvent(tickets);
+  const renderTicket = (ticket: AttendeeTicket) => (
+    <TouchableOpacity
+      key={ticket.id}
+      testID="ticket-card"
+      style={[
+        styles.ticketCard,
+        {
+          backgroundColor: theme.cardBackground,
+          borderColor: theme.border,
+          borderLeftColor: palette.primaryYellow,
+        },
+      ]}
+      onPress={() => router.push({ pathname: '/ticket/[id]', params: { id: ticket.id } })}
+      accessibilityRole="button"
+      accessibilityLabel={`${ticket.eventTitle}, ${ticket.date}, ${ticket.seat}, ticket ${ticket.id}`}
+      accessibilityHint="Opens ticket details and entry QR code"
     >
-      <Text style={[styles.header, { color: theme.text }]}>My Tickets</Text>
+      <View style={styles.ticketHeader}>
+        <Text style={[styles.ticketId, { color: theme.icon }]}>{ticket.id}</Text>
+        <Text
+          style={[
+            styles.verifiedBadge,
+            {
+              backgroundColor: theme.successBadgeBackground,
+              color: theme.successBadgeText,
+            },
+          ]}
+        >
+          Verified
+        </Text>
+      </View>
 
-      {MOCK_TICKETS.length > 0 ? (
-        MOCK_TICKETS.map((ticket) => (
-          <View
-            key={ticket.id}
-            style={[
-              styles.ticketCard,
-              {
-                backgroundColor: theme.cardBackground,
-                borderColor: theme.border,
-                borderLeftColor: palette.primaryYellow,
-              },
-            ]}
-          >
-            <View style={styles.ticketHeader}>
-              <Text style={[styles.ticketId, { color: theme.icon }]}>{ticket.id}</Text>
-              <Text
-                style={[
-                  styles.verifiedBadge,
-                  {
-                    backgroundColor: theme.successBadgeBackground,
-                    color: theme.successBadgeText,
-                  },
-                ]}
-              >
-                Verified
-              </Text>
-            </View>
+      <Text style={[styles.eventTitle, { color: theme.text }]}>{ticket.eventTitle}</Text>
 
-            <Text style={[styles.eventTitle, { color: theme.text }]}>
-              {ticket.eventTitle}
+      <View style={styles.detailsRow}>
+        <View>
+          <Text style={[styles.label, { color: theme.icon }]}>Date</Text>
+          <Text style={[styles.value, { color: theme.text }]}>{ticket.date}</Text>
+        </View>
+        <View>
+          <Text style={[styles.label, { color: theme.icon }]}>Section/Seat</Text>
+          <Text style={[styles.value, { color: theme.text }]}>{ticket.seat}</Text>
+        </View>
+      </View>
+
+      <View style={[styles.txContainer, { borderTopColor: theme.border }]}>
+        <Text style={[styles.txLabel, { color: theme.icon }]}>Transaction Hash</Text>
+        <Text style={[styles.txValue, { color: palette.primaryYellow }]}>{ticket.txHash}</Text>
+      </View>
+    </TouchableOpacity>
+  );
+
+  return (
+    <View style={[styles.container, { backgroundColor: theme.background }]}>
+      {/* Network Error Retry Banner */}
+      {networkError && (
+        <View
+          style={[styles.bannerContainer, { backgroundColor: '#DC2626' }]}
+          testID="network-error-banner"
+          accessibilityRole="alert"
+          accessibilityLiveRegion="assertive"
+        >
+          <View style={styles.bannerContent}>
+            <Ionicons
+              name="cloud-offline-outline"
+              size={20}
+              color="#FFFFFF"
+              style={styles.bannerIcon}
+            />
+            <Text style={styles.bannerText} numberOfLines={2}>
+              {networkError}
             </Text>
-
-            <View style={styles.detailsRow}>
-              <View>
-                <Text style={[styles.label, { color: theme.icon }]}>Date</Text>
-                <Text style={[styles.value, { color: theme.text }]}>{ticket.date}</Text>
-              </View>
-              <View>
-                <Text style={[styles.label, { color: theme.icon }]}>Section/Seat</Text>
-                <Text style={[styles.value, { color: theme.text }]}>{ticket.seat}</Text>
-              </View>
-            </View>
-
-            <View style={[styles.txContainer, { borderTopColor: theme.border }]}>
-              <Text style={[styles.txLabel, { color: theme.icon }]}>Transaction Hash</Text>
-              <Text style={[styles.txValue, { color: palette.primaryYellow }]}>
-                {ticket.txHash}
-              </Text>
-            </View>
           </View>
-        ))
-      ) : (
-        <View style={styles.emptyContainer}>
-          <Text style={[styles.emptyText, { color: theme.icon }]}>
-            You don't have any tickets yet.
-          </Text>
+          <TouchableOpacity
+            style={styles.retryButton}
+            onPress={handleRetry}
+            disabled={isRetrying || refreshing}
+            testID="retry-button"
+            accessibilityRole="button"
+            accessibilityLabel="Retry ticket refresh"
+          >
+            {isRetrying ? (
+              <ActivityIndicator size="small" color="#FFFFFF" />
+            ) : (
+              <View style={styles.retryButtonContent}>
+                <Ionicons name="refresh" size={14} color="#FFFFFF" style={styles.retryIcon} />
+                <Text style={styles.retryButtonText}>Retry</Text>
+              </View>
+            )}
+          </TouchableOpacity>
         </View>
       )}
-    </ScrollView>
+
+      <ScrollView
+        style={{ flex: 1 }}
+        contentContainerStyle={styles.content}
+        testID="tickets-scroll-view"
+        refreshControl={
+          <RefreshControl
+            testID="tickets-refresh-control"
+            refreshing={refreshing}
+            onRefresh={onRefresh}
+            tintColor={palette.primaryYellow}
+            colors={[palette.primaryYellow]}
+          />
+        }
+      >
+        <Text style={[styles.header, { color: theme.text }]}>My Tickets</Text>
+
+        {tickets.length > 0 ? (
+          <>
+            <TouchableOpacity
+              testID="tickets-view-toggle"
+              onPress={() => setGroupedView((current) => !current)}
+              style={[styles.viewToggle, { borderColor: theme.border }]}
+              accessibilityRole="button"
+              accessibilityState={{ selected: groupedView }}
+              accessibilityLabel={
+                groupedView ? 'Show tickets without event groups' : 'Group tickets by event'
+              }
+            >
+              <Text style={[styles.viewToggleText, { color: palette.primaryYellow }]}>
+                {groupedView ? 'Show all tickets' : 'Group by event'}
+              </Text>
+            </TouchableOpacity>
+            {groupedView
+              ? ticketGroups.map((group) => {
+                  const isExpanded = !collapsedGroups[group.key];
+                  return (
+                    <View key={group.key} style={styles.eventGroup}>
+                      <TouchableOpacity
+                        testID={`event-group-${group.key}`}
+                        style={[styles.groupHeader, { borderColor: theme.border }]}
+                        onPress={() =>
+                          setCollapsedGroups((current) => ({
+                            ...current,
+                            [group.key]: !current[group.key],
+                          }))
+                        }
+                        accessibilityRole="button"
+                        accessibilityLabel={`${group.eventTitle}, ${group.date}, ${group.ticketCount} ${group.ticketCount === 1 ? 'ticket' : 'tickets'}`}
+                        accessibilityState={{ expanded: isExpanded }}
+                      >
+                        <View style={styles.groupHeaderText}>
+                          <Text style={[styles.groupTitle, { color: theme.text }]}>
+                            {group.eventTitle}
+                          </Text>
+                          <Text style={[styles.groupDate, { color: theme.icon }]}>
+                            {group.date} · {group.ticketCount}{' '}
+                            {group.ticketCount === 1 ? 'ticket' : 'tickets'}
+                          </Text>
+                        </View>
+                        <Ionicons
+                          name={isExpanded ? 'chevron-up' : 'chevron-down'}
+                          size={20}
+                          color={theme.icon}
+                          accessible={false}
+                        />
+                      </TouchableOpacity>
+                      {isExpanded ? group.tickets.map(renderTicket) : null}
+                    </View>
+                  );
+                })
+              : tickets
+                  .slice()
+                  .sort((a, b) => a.id.localeCompare(b.id))
+                  .map(renderTicket)}
+          </>
+        ) : (
+          <View style={styles.emptyContainer}>
+            <Text style={[styles.emptyText, { color: theme.icon }]}>
+              You don&apos;t have any tickets yet.
+            </Text>
+          </View>
+        )}
+      </ScrollView>
+    </View>
   );
 }
 
-// Only theme-independent structural styles remain here.
 const styles = StyleSheet.create({
+  container: {
+    flex: 1,
+  },
   content: {
     padding: 16,
+  },
+  bannerContainer: {
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    zIndex: 10,
+    elevation: 4,
+    shadowColor: '#000000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.25,
+    shadowRadius: 3,
+  },
+  bannerContent: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginRight: 12,
+  },
+  bannerIcon: {
+    marginRight: 8,
+  },
+  bannerText: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '600',
+    flexShrink: 1,
+  },
+  retryButton: {
+    backgroundColor: 'rgba(255, 255, 255, 0.25)',
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.4)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  retryButtonContent: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  retryIcon: {
+    marginRight: 4,
+  },
+  retryButtonText: {
+    color: '#FFFFFF',
+    fontSize: 12,
+    fontWeight: 'bold',
   },
   header: {
     fontSize: 24,
     fontWeight: 'bold',
     marginBottom: 20,
+  },
+  viewToggle: {
+    alignSelf: 'flex-start',
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    marginBottom: 16,
+  },
+  viewToggleText: {
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  eventGroup: {
+    marginBottom: 8,
+  },
+  groupHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    borderWidth: 1,
+    borderRadius: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    marginBottom: 12,
+  },
+  groupHeaderText: {
+    flex: 1,
+    marginRight: 12,
+  },
+  groupTitle: {
+    fontSize: 16,
+    fontWeight: '700',
+  },
+  groupDate: {
+    fontSize: 12,
+    marginTop: 4,
   },
   ticketCard: {
     borderRadius: 12,

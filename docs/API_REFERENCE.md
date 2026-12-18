@@ -309,6 +309,19 @@ Validates a signed attendee ticket QR payload and checks the corresponding ticke
 - `404` — ticket or QR payload not found
 - `409` — ticket already scanned or QR already used
 
+### Webhooks
+
+Organizer webhook endpoints. Payload format, signature verification
+(`X-Agora-Signature`), retries and deduplication are covered in
+**[webhooks.md](webhooks.md)**.
+
+- `POST /webhooks` - Register an endpoint (max 5 active per organizer)
+- `GET /webhooks` - List endpoints (secrets are never returned)
+- `DELETE /webhooks/:id` - Deactivate an endpoint
+- `POST /webhooks/:id/test` - Send a signed `Ping` delivery
+- `GET /webhooks/failures` - List deliveries that failed all retries
+- `POST /webhooks/failures/:id/retry` - Redeliver a failed message
+
 ## Error Codes Reference
 
 | Error Code | HTTP Status | Description |
@@ -373,7 +386,24 @@ The following endpoints are planned for future implementation:
 - `PUT /users/profile` - Update user profile
 
 ### Events
-- `GET /events` - List events
+- `GET /events` - List events (cursor pagination)
+
+  Query parameters:
+  - `limit` (optional): page size, default 20, maximum 100
+  - `cursor` (optional): opaque cursor from previous response `pagination.next_cursor`
+  - `count` (optional): set `false` to omit `meta.total` for faster responses (default true)
+
+  Response includes `pagination.has_more`, `pagination.page_size`, and `pagination.next_cursor`. Pass `pagination.next_cursor` as `cursor` in the next request. `meta.total` is included unless `count=false`.
+
+  Example:
+  ```
+  GET /api/v1/events?limit=20
+  ```
+  Response:
+  ```json
+  { "success": true, "data": [], "pagination": { "has_more": true, "page_size": 20, "next_cursor": "..." }, "meta": { "total": 100 } }
+  ```
+  Next page: `GET /api/v1/events?limit=20&cursor=...`
 - `POST /events` - Create event
 - `GET /events/:id` - Get event details
 - `PUT /events/:id` - Update event

@@ -90,6 +90,29 @@ export interface ScanOutcome {
 }
 
 /**
+ * Issue #1925: event-scoped scan history for gate staff.
+ *
+ * A history entry is either server-confirmed (the backend accepted the scan)
+ * or locally queued (the device verified the QR offline and will sync later).
+ * Queued entries are NEVER treated as server-confirmed.
+ */
+export type ScanHistoryStatus = 'confirmed' | 'queued';
+
+export interface ScanHistoryEntry {
+  /** Event this entry belongs to — history is always scoped to one event. */
+  eventId: string;
+  ticketId: string;
+  /** Server-confirmed result (e.g. 'VALID', 'ALREADY_SCANNED') or local result. */
+  result: string;
+  /** Unix milliseconds when the scan happened on the device. */
+  scannedAtMs: number;
+  /** Whether the backend has confirmed this scan. */
+  status: ScanHistoryStatus;
+  /** Unix milliseconds when the server confirmed the scan (confirmed only). */
+  confirmedAtMs?: number;
+}
+
+/**
  * Interface for persisting the scan log between app restarts.
  * A concrete implementation using AsyncStorage or SQLite can be injected
  * by the scanner app. If omitted, the scanner uses in-memory storage only.
@@ -139,6 +162,117 @@ export class InMemoryScanStore implements ScanStore {
   /** Exposed for testing only. */
   get size(): number {
     return this.records.size;
+  }
+}
+
+// ── Event-scoped scan history (Issue #1925) ───────────────────────────────────
+
+/**
+ * In-memory, event-scoped scan history for gate staff.
+ *
+ * Stores only the minimal fields needed to review recent check-ins
+ * (eventId, ticketId, result, scan time, confirmation status) — no attendee
+ * personal data is retained. Entries are keyed by eventId so switching the
+ * selected event never leaks another event's history.
+ */
+export class ScanHistoryStore {
+  private readonly entriesByEvent = new Map<string, ScanHistoryEntry[]>();
+
+  /**
+   * Record a locally verified scan. It starts as 'queued' and is never
+   * treated as server-confirmed until `confirm` is called.
+   */
+  recordQueued(
+    eventId: string,
+    ticketId: string,
+    result: string,
+    scannedAtMs: number = Date.now()
+  ): ScanHistoryEntry {
+    const entry: ScanHistoryEntry = {
+      eventId,
+      ticketId,
+      result,
+      scannedAtMs,
+      status: 'queued',
+    };
+    this.append(eventId, entry);
+    return entry;
+  }
+
+  /**
+   * Mark a previously queued entry as server-confirmed. Returns the updated
+   * entry, or null if no matching queued entry exists for this event.
+   */
+  confirm(
+    eventId: string,
+    ticketId: string,
+    confirmedAtMs: number = Date.now()
+  ): ScanHistoryEntry | null {
+    const list = this.entriesByEvent.get(eventId);
+    if (!list) return null;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const entry = list[i];
+      if (entry.ticketId === ticketId && entry.status === 'queued') {
+        const updated: ScanHistoryEntry = {
+          ...entry,
+          status: 'confirmed',
+          confirmedAtMs,
+        };
+        list[i] = updated;
+        return updated;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Record a scan that the server confirmed directly (e.g. online scan).
+   */
+  recordConfirmed(
+    eventId: string,
+    ticketId: string,
+    result: string,
+    scannedAtMs: number = Date.now(),
+    confirmedAtMs: number = scannedAtMs
+  ): ScanHistoryEntry {
+    const entry: ScanHistoryEntry = {
+      eventId,
+      ticketId,
+      result,
+      scannedAtMs,
+      status: 'confirmed',
+      confirmedAtMs,
+    };
+    this.append(eventId, entry);
+    return entry;
+  }
+
+  /**
+   * Returns history for the given event, newest first. Empty array when the
+   * event has no scans yet (drives the empty state in the UI).
+   */
+  getHistory(eventId: string): ScanHistoryEntry[] {
+    const list = this.entriesByEvent.get(eventId) ?? [];
+    return [...list].sort((a, b) => b.scannedAtMs - a.scannedAtMs);
+  }
+
+  /** Returns queued (not yet server-confirmed) entries for an event. */
+  getQueued(eventId: string): ScanHistoryEntry[] {
+    return this.getHistory(eventId).filter((e) => e.status === 'queued');
+  }
+
+  /** Clears history for a single event (e.g. when switching events). */
+  clearEvent(eventId: string): void {
+    this.entriesByEvent.delete(eventId);
+  }
+
+  private append(eventId: string, entry: ScanHistoryEntry): void {
+    const list = this.entriesByEvent.get(eventId);
+    if (list) {
+      list.push(entry);
+    } else {
+      this.entriesByEvent.set(eventId, [entry]);
+    }
   }
 }
 
@@ -225,85 +359,6 @@ export class OfflineScanner {
           result: ScanResult.EXPIRED_TIMESTAMP,
           ticketId,
           record: null,
-          message: `EXPIRED QR CODE: The QR code for ticket ${ticketId} has expired. Ask the attendee to refresh their ticket screen.`,
-        };
-      }
-      // bad_payload already handled above
-      return {
-        result: ScanResult.BAD_PAYLOAD,
-        ticketId,
-        record: null,
-        message: 'This QR code could not be verified.',
-      };
-    }
+          message: `EXPIRED QR CODE: The QR code for ticket ${ticketId} has expired. Ask the attendee
 
-    // Step 4: double-scan check
-    const existing = await this.store.get(ticketId);
-    if (existing) {
-      return {
-        result: ScanResult.ALREADY_SCANNED,
-        ticketId,
-        record: existing,
-        message: `DUPLICATE SCAN: Ticket ${ticketId} was already admitted at ${formatTime(existing.scannedAtS)}. Do not admit again.`,
-      };
-    }
-
-    // Step 5: record the valid scan
-    const nowS = Math.floor(nowMs / 1000);
-    const record: ScanRecord = {
-      ticketId,
-      scannedAtS: nowS,
-      payloadTimestampS: timestampS,
-    };
-    await this.store.set(ticketId, record);
-
-    return {
-      result: ScanResult.VALID,
-      ticketId,
-      record,
-      message: `✓ ADMIT: Ticket ${ticketId} is valid.`,
-    };
-  }
-
-  /**
-   * Returns all scan records from the log.
-   */
-  async getScanLog(): Promise<ScanRecord[]> {
-    return this.store.getAll();
-  }
-
-  /**
-   * Clears the scan log (e.g. between events).
-   */
-  async clearScanLog(): Promise<void> {
-    return this.store.clear();
-  }
-
-  /**
-   * Returns the number of tickets registered in the event key map.
-   */
-  get registeredTicketCount(): number {
-    return this.publicKeys.size;
-  }
-
-  /**
-   * Adds or updates a public key in the key map (e.g. when doing a partial
-   * sync during the event). Does NOT affect the scan log.
-   *
-   * @param ticketId     Ticket identifier.
-   * @param pubKeyB64    Base64url-encoded 32-byte Ed25519 public key.
-   */
-  addPublicKey(ticketId: string, pubKeyB64: string): void {
-    this.publicKeys.set(ticketId, fromBase64Url(pubKeyB64));
-  }
-}
-
-// ── Helpers ───────────────────────────────────────────────────────────────────
-
-function formatTime(unixS: number): string {
-  return new Date(unixS * 1000).toLocaleTimeString([], {
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  });
-}
+/* … truncated 2097 chars — edit only what you need near the top … */

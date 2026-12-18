@@ -71,18 +71,18 @@ export const CHECKOUT_STEP_ORDER: CheckoutStepId[] = [
 
 export interface CheckoutReceipt {
   ticketId: string;
-  paymentId: string;
-  eventId: string;
-  eventTitle: string;
-  tierName: string;
-  quantity: number;
-  unitPriceUsdc: number;
-  platformFeeUsdc: number;
-  totalPaidUsdc: number;
-  approvalTxHash: string;
-  paymentTxHash: string;
-  buyerPublicKey: string;
-  completedAt: string; // ISO timestamp
+  paymentId?: string;
+  eventId?: string;
+  eventTitle?: string;
+  tierName?: string;
+  quantity?: number;
+  unitPriceUsdc?: number;
+  platformFeeUsdc?: number;
+  totalPaidUsdc?: number;
+  approvalTxHash?: string;
+  paymentTxHash?: string;
+  buyerPublicKey?: string;
+  completedAt?: string;
   /** Signed waiting-room access grant the buyer redeemed (Issue #1187). */
   grantToken?: string;
 }

@@ -1,8 +1,8 @@
 "use client";
 
 import Image from "next/image";
+import Link from "next/link";
 import useSWR from "swr";
-import { UserInfoCard } from "@/components/profile/UserInfoCard";
 
 const socials = [
   { name: "Instagram", icon: "/icons/instagram.svg", href: "#" },
@@ -78,7 +78,7 @@ function ProfileSkeleton() {
 export function ProfileSidebar({ address = "me" }: { address?: string }) {
   const { data, error, isLoading } = useSWR<ProfileResponse, FetchError>(
     `/api/v1/profile/${encodeURIComponent(address)}`,
-    fetcher,
+    fetcher
   );
 
   if (isLoading) {
@@ -94,17 +94,33 @@ export function ProfileSidebar({ address = "me" }: { address?: string }) {
   const displayName = profile?.displayName ?? "Agora Organizer";
   const avatarUrl = profile?.avatarUrl || "/images/pfp.png";
   const joinedDate = profile?.createdAt
-    ? new Intl.DateTimeFormat("en", { month: "long", year: "numeric" }).format(new Date(profile.createdAt))
+    ? new Intl.DateTimeFormat("en", { month: "long", year: "numeric" }).format(
+        new Date(profile.createdAt)
+      )
     : "Recently";
 
   return (
     <aside className="bg-white rounded-2xl p-6 flex flex-col gap-6 shadow-sm border border-border-warm">
-      <UserInfoCard
-        displayName={displayName}
-        address={profile?.address ?? ""}
-        bio={profile?.bio}
-        avatarUrl={avatarUrl}
-      />
+      <div className="flex flex-col items-center gap-3 text-center">
+        <Image
+          src={avatarUrl}
+          alt={displayName}
+          width={96}
+          height={96}
+          className="h-24 w-24 rounded-full object-cover"
+        />
+        <h2 className="text-xl font-semibold text-ink-soft">{displayName}</h2>
+        {profile?.bio && <p className="text-sm text-gray-500">{profile.bio}</p>}
+      </div>
+
+      {address === "me" && (
+        <Link
+          href="/profile/edit"
+          className="self-center text-sm font-medium text-[#1A1A1A] underline underline-offset-4 hover:text-gray-600"
+        >
+          Edit profile
+        </Link>
+      )}
 
       {/* Joined Date */}
       <div className="flex items-center gap-2 text-sm text-gray-500">

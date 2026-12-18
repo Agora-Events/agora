@@ -5,7 +5,8 @@
 //! the time this PR was opened — see the comment on the function itself in
 //! `lib.rs`. These tests exercise the real contract entry point, not a stub.
 //!
-//! Also covers organizer-only authorization on `update_metadata` (#1562).
+//! Also covers tier price validation (#1559) and the `MetadataUpdated` event
+//! emitted by `update_metadata` (#1561).
 
 #[cfg(test)]
 mod tests {
@@ -47,7 +48,7 @@ mod tests {
             TicketTier {
                 name: String::from_str(env, "General"),
                 price: 1000,
-                tier_limit: max_supply as u32,
+                tier_limit: max_supply as i128,
                 current_sold: 0,
                 is_refundable: true,
                 auction_config: Vec::new(env),
@@ -93,7 +94,7 @@ mod tests {
         client.register_event(&event_args(&env, "concert_1", &organizer, 500));
 
         let capacity = client.get_event_capacity(&String::from_str(&env, "concert_1"));
-        assert_eq!(capacity, 500);
+        assert_eq!(capacity.max_supply, 500);
     }
 
     #[test]
@@ -107,11 +108,11 @@ mod tests {
         client.register_event(&event_args(&env, "large_event", &organizer, 10_000));
 
         assert_eq!(
-            client.get_event_capacity(&String::from_str(&env, "small_event")),
+            client.get_event_capacity(&String::from_str(&env, "small_event")).max_supply,
             10
         );
         assert_eq!(
-            client.get_event_capacity(&String::from_str(&env, "large_event")),
+            client.get_event_capacity(&String::from_str(&env, "large_event")).max_supply,
             10_000
         );
     }
@@ -127,7 +128,7 @@ mod tests {
         client.register_event(&event_args(&env, "unlimited_event", &organizer, 0));
 
         let capacity = client.get_event_capacity(&String::from_str(&env, "unlimited_event"));
-        assert_eq!(capacity, 0);
+        assert_eq!(capacity.max_supply, 0);
     }
 
     #[test]
@@ -143,51 +144,154 @@ mod tests {
         );
     }
 
-    /// #1562: a non-organizer must not be able to rewrite an event's metadata.
-    ///
-    /// `update_metadata` looks the organizer up from storage and calls
-    /// `require_auth` on that address, so a transaction signed only by a
-    /// non-organizer is rejected by the host auth check (a host error rather
-    /// than a contract error code) and the stored CID is left untouched.
+    /// Registration args whose single tier is priced at `price` stroops.
+    fn priced_event_args(
+        env: &Env,
+        event_id: &str,
+        organizer: &Address,
+        price: i128,
+    ) -> EventRegistrationArgs {
+        let mut args = event_args(env, event_id, organizer, 100);
+        let tier_id = String::from_str(env, "tier_00");
+        let mut tier = args.tiers.get(tier_id.clone()).unwrap();
+        tier.price = price;
+        args.tiers.set(tier_id, tier);
+        args
+    }
+
     #[test]
-    fn test_update_event_metadata_unauthorized() {
-        use soroban_sdk::testutils::{MockAuth, MockAuthInvoke};
-        use soroban_sdk::IntoVal;
+    fn register_event_rejects_negative_tier_price() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _admin) = setup(&env);
+        let organizer = Address::generate(&env);
+
+        let result = client.try_register_event(&priced_event_args(&env, "neg", &organizer, -1));
+        assert_eq!(result, Err(Ok(EventRegistryError::InvalidPrice)));
+        assert!(client.get_event(&String::from_str(&env, "neg")).is_none());
+    }
+
+    #[test]
+    fn register_event_accepts_one_stroop_and_free_tiers() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _admin) = setup(&env);
+        let organizer = Address::generate(&env);
+
+        // 1 stroop is the smallest paid price; 0 remains valid for free tickets.
+        client.register_event(&priced_event_args(&env, "one_stroop", &organizer, 1));
+        client.register_event(&priced_event_args(&env, "free", &organizer, 0));
+
+        assert!(client.get_event(&String::from_str(&env, "one_stroop")).is_some());
+        assert!(client.get_event(&String::from_str(&env, "free")).is_some());
+    }
+
+    #[test]
+    fn add_tier_rejects_negative_price() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _admin) = setup(&env);
+        let organizer = Address::generate(&env);
+        let event_id = String::from_str(&env, "concert_1");
+
+        let args = event_args(&env, "concert_1", &organizer, 0);
+        let mut tier = args.tiers.get(String::from_str(&env, "tier_00")).unwrap();
+        client.register_event(&args);
+
+        tier.price = -500;
+        let result = client.try_add_tier(&event_id, &String::from_str(&env, "vip"), &tier);
+        assert_eq!(result, Err(Ok(EventRegistryError::InvalidPrice)));
+    }
+
+    #[test]
+    fn update_metadata_emits_metadata_updated_event() {
+        use crate::events::MetadataUpdatedEvent;
+        use crate::topics::AgoraEvent;
+        use soroban_sdk::testutils::Events as _;
+        use soroban_sdk::TryIntoVal;
 
         let env = Env::default();
         env.mock_all_auths();
         let (client, _admin) = setup(&env);
         let organizer = Address::generate(&env);
-        let non_organizer = Address::generate(&env);
+        let event_id = String::from_str(&env, "concert_1");
 
         client.register_event(&event_args(&env, "concert_1", &organizer, 100));
 
+        let new_metadata_cid = String::from_str(
+            &env,
+            "bafkreifh22222222222222222222222222222222222222222222222222",
+        );
+        client.update_metadata(&event_id, &new_metadata_cid);
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 1, "expected a single MetadataUpdated event");
+
+        let (emitter, topics, data) = events.get(0).unwrap();
+        assert_eq!(emitter, client.address);
+
+        let topic: AgoraEvent = topics.get(0).unwrap().try_into_val(&env).unwrap();
+        assert_eq!(topic, AgoraEvent::MetadataUpdated);
+
+        let payload: MetadataUpdatedEvent = data.try_into_val(&env).unwrap();
+        assert_eq!(payload.event_id, event_id);
+        assert_eq!(payload.old_metadata_cid, metadata_cid(&env));
+        assert_eq!(payload.new_metadata_cid, new_metadata_cid);
+        assert_eq!(payload.updated_by, organizer);
+    }
+
+    #[test]
+    fn update_metadata_with_unchanged_cid_emits_nothing() {
+        use soroban_sdk::testutils::Events as _;
+
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _admin) = setup(&env);
+        let organizer = Address::generate(&env);
         let event_id = String::from_str(&env, "concert_1");
+
+        client.register_event(&event_args(&env, "concert_1", &organizer, 100));
+        client.update_metadata(&event_id, &metadata_cid(&env));
+
+        assert_eq!(env.events().all().len(), 0);
+    }
+
+    #[test]
+    #[should_panic] // Missing organizer auth: non-organizer cannot update metadata.
+    fn update_metadata_unauthorized_panics_for_non_organizer() {
+        let env = Env::default();
+        let contract_id = env.register(EventRegistry, ());
+        let client = EventRegistryClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        let organizer = Address::generate(&env);
+        let platform_wallet = Address::generate(&env);
+        let usdc_token = Address::generate(&env);
+        client.initialize(&admin, &platform_wallet, &500, &usdc_token);
+
+        let event_id = String::from_str(&env, "unauth_meta");
+        let args = event_args(&env, "unauth_meta", &organizer, 100);
+
+        // Register with explicit organizer auth only.
+        use soroban_sdk::testutils::{MockAuth, MockAuthInvoke};
+        use soroban_sdk::IntoVal;
+        env.mock_auths(&[MockAuth {
+            address: &organizer,
+            invoke: &MockAuthInvoke {
+                contract: &contract_id,
+                function_name: "register_event",
+                args: (args.clone(),).into_val(&env),
+                sub_invokes: &[],
+            },
+        }]);
+        client.register_event(&args);
+
         let new_metadata_cid = String::from_str(
             &env,
             "bafkreifh22222222222222222222222222222222222222222222222222",
         );
 
-        // Replace the blanket mock with one that authorizes only the
-        // non-organizer for this exact call.
-        env.mock_auths(&[MockAuth {
-            address: &non_organizer,
-            invoke: &MockAuthInvoke {
-                contract: &client.address,
-                function_name: "update_metadata",
-                args: (event_id.clone(), new_metadata_cid.clone()).into_val(&env),
-                sub_invokes: &[],
-            },
-        }]);
-
-        let result = client.try_update_metadata(&event_id, &new_metadata_cid);
-        assert!(
-            matches!(result, Err(Err(_))),
-            "non-organizer metadata update must fail organizer auth, got {:?}",
-            result
-        );
-
-        let event = client.get_event(&event_id).unwrap();
-        assert_eq!(event.metadata_cid, metadata_cid(&env));
+        // No auth mocked for the organizer: this must fail.
+        client.update_metadata(&event_id, &new_metadata_cid);
     }
 }

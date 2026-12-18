@@ -73,3 +73,29 @@ pub fn set_resale_royalty_bps(
         .set(&DataKey::ResaleRoyaltyBps(event_id), &bps);
     Ok(())
 }
+
+/// Cancels the resale listing for `payment_id` if it is still `Active` and
+/// emits `ResaleCancelled` with the seller. Returns `true` when a listing was
+/// cancelled. Used when the ticket behind a listing is refunded (#1961) or no
+/// longer held by the seller (#1959).
+pub fn cancel_active_listing(env: &Env, payment_id: String) -> bool {
+    let Some(mut listing) = get_resale_listing(env, payment_id.clone()) else {
+        return false;
+    };
+    if listing.status != ResaleStatus::Active {
+        return false;
+    }
+    listing.status = ResaleStatus::Cancelled;
+    store_resale_listing(env, &listing);
+
+    #[allow(deprecated)]
+    env.events().publish(
+        (crate::events::AgoraEvent::ResaleCancelled,),
+        crate::events::ResaleCancelledEvent {
+            payment_id,
+            seller: listing.seller,
+            timestamp: env.ledger().timestamp(),
+        },
+    );
+    true
+}

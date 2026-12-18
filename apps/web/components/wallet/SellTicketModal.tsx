@@ -54,18 +54,37 @@ export function SellTicketModal({
       let userAddress = "";
       try {
         const freighter = await import("@stellar/freighter-api");
-        const connectedObj = await freighter.isConnected();
-        walletConnected = typeof connectedObj === "boolean" ? connectedObj : Boolean(connectedObj?.isConnected);
+        const connectedObj: unknown = await freighter.isConnected();
+        walletConnected =
+          typeof connectedObj === "boolean"
+            ? connectedObj
+            : Boolean(
+                connectedObj &&
+                  typeof connectedObj === "object" &&
+                  "isConnected" in connectedObj &&
+                  (connectedObj as { isConnected?: unknown }).isConnected,
+              );
         if (walletConnected) {
-          const access = await freighter.requestAccess();
-          userAddress = typeof access === "string" ? access : access?.address || "";
+          const access: unknown = await freighter.requestAccess();
+          userAddress =
+            typeof access === "string"
+              ? access
+              : access &&
+                  typeof access === "object" &&
+                  "address" in access &&
+                  typeof (access as { address?: unknown }).address === "string"
+                ? (access as { address: string }).address
+                : "";
         }
       } catch {
         walletConnected = false;
       }
 
-      if (!userAddress) {
-        userAddress = "GSELLERWALLETADDRESS1234567890";
+      if (!walletConnected || !userAddress) {
+        const msg = "Please connect your Freighter wallet to list this ticket for resale.";
+        setError(msg);
+        toast.error(msg);
+        return;
       }
 
       // 2. Generate Resale Smart Contract Transaction XDR
