@@ -255,4 +255,43 @@ mod tests {
 
         assert_eq!(env.events().all().len(), 0);
     }
+
+    #[test]
+    #[should_panic] // Missing organizer auth: non-organizer cannot update metadata.
+    fn update_metadata_unauthorized_panics_for_non_organizer() {
+        let env = Env::default();
+        let contract_id = env.register(EventRegistry, ());
+        let client = EventRegistryClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        let organizer = Address::generate(&env);
+        let platform_wallet = Address::generate(&env);
+        let usdc_token = Address::generate(&env);
+        client.initialize(&admin, &platform_wallet, &500, &usdc_token);
+
+        let event_id = String::from_str(&env, "unauth_meta");
+        let args = event_args(&env, "unauth_meta", &organizer, 100);
+
+        // Register with explicit organizer auth only.
+        use soroban_sdk::testutils::{MockAuth, MockAuthInvoke};
+        use soroban_sdk::IntoVal;
+        env.mock_auths(&[MockAuth {
+            address: &organizer,
+            invoke: &MockAuthInvoke {
+                contract: &contract_id,
+                function_name: "register_event",
+                args: (args.clone(),).into_val(&env),
+                sub_invokes: &[],
+            },
+        }]);
+        client.register_event(&args);
+
+        let new_metadata_cid = String::from_str(
+            &env,
+            "bafkreifh22222222222222222222222222222222222222222222222222",
+        );
+
+        // No auth mocked for the organizer: this must fail.
+        client.update_metadata(&event_id, &new_metadata_cid);
+    }
 }
