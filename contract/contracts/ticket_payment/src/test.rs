@@ -12069,3 +12069,242 @@ fn test_transfer_after_cancelling_listing_succeeds() {
     client.transfer_ticket(&payment_id, &to, &None);
     assert_eq!(client.get_payment_status(&payment_id).unwrap().buyer_address, to);
 }
+
+// ---------------------------------------------------------------------------
+// Issue #1962 — confirm_payment state validation tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_confirm_payment_returns_payment_not_found_for_missing_id() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _admin, _, _, _) = setup_test(&env);
+
+    let result = client.try_confirm_payment(
+        &String::from_str(&env, "does_not_exist"),
+        &String::from_str(&env, "tx_hash"),
+    );
+    assert_eq!(
+        result,
+        Err(Ok(TicketPaymentError::PaymentNotFound.into()))
+    );
+}
+
+#[test]
+fn test_confirm_payment_pending_to_confirmed_succeeds() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _admin, usdc_id, _, _) = setup_test(&env);
+
+    let buyer = Address::generate(&env);
+    let payment_id = String::from_str(&env, "confirm_pending");
+    let tx_hash = String::from_str(&env, "tx_ok");
+
+    let payment = Payment {
+        payment_id: payment_id.clone(),
+        event_id: String::from_str(&env, "e1"),
+        buyer_address: buyer.clone(),
+        owner_address: buyer,
+        ticket_tier_id: String::from_str(&env, "t1"),
+        token_address: env.as_contract(&client.address, || get_usdc_token(&env)),
+        amount: 100,
+        platform_fee: 5,
+        organizer_amount: 95,
+        status: PaymentStatus::Pending,
+        transaction_hash: String::from_str(&env, ""),
+        created_at: 100,
+        confirmed_at: None,
+        refunded_amount: 0,
+        is_soulbound: false,
+        last_checked_in_at: 0,
+        referral_amount: 0,
+        referrer: None,
+    };
+    env.as_contract(&client.address, || store_payment(&env, payment));
+
+    let result = client.try_confirm_payment(&payment_id, &tx_hash);
+    assert!(result.is_ok(), "Pending → Confirmed must succeed");
+
+    let updated = client.get_payment_status(&payment_id).unwrap();
+    assert_eq!(updated.status, PaymentStatus::Confirmed);
+    assert_eq!(updated.transaction_hash, tx_hash);
+    assert!(updated.confirmed_at.is_some());
+}
+
+#[test]
+fn test_confirm_payment_already_confirmed_is_idempotent() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _admin, _, _, _) = setup_test(&env);
+
+    let buyer = Address::generate(&env);
+    let payment_id = String::from_str(&env, "confirm_idem");
+
+    let payment = Payment {
+        payment_id: payment_id.clone(),
+        event_id: String::from_str(&env, "e1"),
+        buyer_address: buyer.clone(),
+        owner_address: buyer,
+        ticket_tier_id: String::from_str(&env, "t1"),
+        token_address: env.as_contract(&client.address, || get_usdc_token(&env)),
+        amount: 100,
+        platform_fee: 5,
+        organizer_amount: 95,
+        status: PaymentStatus::Confirmed,
+        transaction_hash: String::from_str(&env, "original_tx"),
+        created_at: 100,
+        confirmed_at: Some(200),
+        refunded_amount: 0,
+        is_soulbound: false,
+        last_checked_in_at: 0,
+        referral_amount: 0,
+        referrer: None,
+    };
+    env.as_contract(&client.address, || store_payment(&env, payment));
+
+    let result = client.try_confirm_payment(
+        &payment_id,
+        &String::from_str(&env, "new_tx"),
+    );
+    assert!(result.is_ok(), "Already-Confirmed retry must be Ok(())");
+
+    // The original tx hash and confirmed_at must be unchanged.
+    let stored = client.get_payment_status(&payment_id).unwrap();
+    assert_eq!(stored.transaction_hash, String::from_str(&env, "original_tx"));
+    assert_eq!(stored.confirmed_at, Some(200));
+}
+
+#[test]
+fn test_confirm_payment_refunded_returns_invalid_status() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _admin, _, _, _) = setup_test(&env);
+
+    let buyer = Address::generate(&env);
+    let payment_id = String::from_str(&env, "confirm_refunded");
+
+    let payment = Payment {
+        payment_id: payment_id.clone(),
+        event_id: String::from_str(&env, "e1"),
+        buyer_address: buyer.clone(),
+        owner_address: buyer,
+        ticket_tier_id: String::from_str(&env, "t1"),
+        token_address: env.as_contract(&client.address, || get_usdc_token(&env)),
+        amount: 100,
+        platform_fee: 5,
+        organizer_amount: 95,
+        status: PaymentStatus::Refunded,
+        transaction_hash: String::from_str(&env, ""),
+        created_at: 100,
+        confirmed_at: None,
+        refunded_amount: 100,
+        is_soulbound: false,
+        last_checked_in_at: 0,
+        referral_amount: 0,
+        referrer: None,
+    };
+    env.as_contract(&client.address, || store_payment(&env, payment));
+
+    let result = client.try_confirm_payment(
+        &payment_id,
+        &String::from_str(&env, "tx_hash"),
+    );
+    assert_eq!(
+        result,
+        Err(Ok(TicketPaymentError::InvalidPaymentStatus.into()))
+    );
+}
+
+#[test]
+fn test_confirm_payment_checked_in_returns_invalid_status() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _admin, _, _, _) = setup_test(&env);
+
+    let buyer = Address::generate(&env);
+    let payment_id = String::from_str(&env, "confirm_checkedin");
+
+    let payment = Payment {
+        payment_id: payment_id.clone(),
+        event_id: String::from_str(&env, "e1"),
+        buyer_address: buyer.clone(),
+        owner_address: buyer,
+        ticket_tier_id: String::from_str(&env, "t1"),
+        token_address: env.as_contract(&client.address, || get_usdc_token(&env)),
+        amount: 100,
+        platform_fee: 5,
+        organizer_amount: 95,
+        status: PaymentStatus::CheckedIn,
+        transaction_hash: String::from_str(&env, ""),
+        created_at: 100,
+        confirmed_at: Some(150),
+        refunded_amount: 0,
+        is_soulbound: false,
+        last_checked_in_at: 300,
+        referral_amount: 0,
+        referrer: None,
+    };
+    env.as_contract(&client.address, || store_payment(&env, payment));
+
+    let result = client.try_confirm_payment(
+        &payment_id,
+        &String::from_str(&env, "tx_hash"),
+    );
+    assert_eq!(
+        result,
+        Err(Ok(TicketPaymentError::InvalidPaymentStatus.into()))
+    );
+}
+
+#[test]
+fn test_confirm_payment_emits_correct_old_status() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _admin, _, _, _) = setup_test(&env);
+
+    let buyer = Address::generate(&env);
+    let payment_id = String::from_str(&env, "confirm_event_check");
+    let tx_hash = String::from_str(&env, "tx_evt");
+
+    let payment = Payment {
+        payment_id: payment_id.clone(),
+        event_id: String::from_str(&env, "e1"),
+        buyer_address: buyer.clone(),
+        owner_address: buyer,
+        ticket_tier_id: String::from_str(&env, "t1"),
+        token_address: env.as_contract(&client.address, || get_usdc_token(&env)),
+        amount: 100,
+        platform_fee: 5,
+        organizer_amount: 95,
+        status: PaymentStatus::Pending,
+        transaction_hash: String::from_str(&env, ""),
+        created_at: 100,
+        confirmed_at: None,
+        refunded_amount: 0,
+        is_soulbound: false,
+        last_checked_in_at: 0,
+        referral_amount: 0,
+        referrer: None,
+    };
+    env.as_contract(&client.address, || store_payment(&env, payment));
+
+    client.confirm_payment(&payment_id, &tx_hash);
+
+    // Find the PaymentStatusChanged event and verify old_status == Pending.
+    let mut found = false;
+    for (addr, topics, data) in env.events().all().iter() {
+        if &addr != &client.address || topics.is_empty() {
+            continue;
+        }
+        let topic: Result<crate::events::AgoraEvent, _> =
+            topics.get(0).unwrap().try_into_val(&env);
+        if topic == Ok(crate::events::AgoraEvent::PaymentStatusChanged) {
+            let evt: crate::events::PaymentStatusChangedEvent =
+                data.try_into_val(&env).unwrap();
+            assert_eq!(evt.old_status, PaymentStatus::Pending);
+            assert_eq!(evt.new_status, PaymentStatus::Confirmed);
+            found = true;
+        }
+    }
+    assert!(found, "PaymentStatusChanged event must have been emitted");
+}

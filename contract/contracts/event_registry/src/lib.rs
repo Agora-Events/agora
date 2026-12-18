@@ -1568,6 +1568,11 @@ impl EventRegistry {
         // Only the organizer can authorize scanners
         auth::require_organizer(&env, &event_id, &event_info.organizer_address)?;
 
+        // Idempotent: already authorized → no-op, no duplicate event.
+        if storage::is_scanner_authorized(&env, event_id.clone(), &scanner) {
+            return Ok(());
+        }
+
         storage::authorize_scanner(&env, event_id.clone(), &scanner);
 
         env.events().publish(
@@ -1600,6 +1605,11 @@ impl EventRegistry {
 
         // Only the organizer can revoke scanners
         auth::require_organizer(&env, &event_id, &event_info.organizer_address)?;
+
+        // Idempotent: already not authorized → no-op, no spurious event.
+        if !storage::is_scanner_authorized(&env, event_id.clone(), &scanner) {
+            return Ok(());
+        }
 
         storage::remove_scanner(&env, event_id.clone(), &scanner);
 
@@ -2799,3 +2809,6 @@ mod test_waitlist;
 
 #[cfg(test)]
 mod test_postpone;
+
+#[cfg(test)]
+mod test_scanner_idempotency;
