@@ -19,6 +19,8 @@
 //! 3. Security headers
 //! 4. Database connection state
 
+pub mod tickets;
+
 use crate::handlers::indexer::{indexer_health, replay_indexer, IndexerAdminState};
 use crate::handlers::{delta_sync, sync_status, SyncState};
 use axum::{
@@ -301,14 +303,12 @@ pub async fn create_routes(
         )
         .with_state(affiliate_state);
 
-    // Ticket PDF route (Issue #1341)
-    let ticket_pdf_state = crate::handlers::tickets::TicketState {
+    // Ticket routes (PDF + rate limiting for abuse prevention, Issue #1586)
+    let ticket_state = crate::handlers::tickets::TicketState {
         pool: pool.clone(),
         redis: redis.clone(),
     };
-    let ticket_pdf_routes = Router::new()
-        .route("/:id/pdf", get(crate::handlers::tickets::get_ticket_pdf))
-        .with_state(ticket_pdf_state);
+    let ticket_pdf_routes = crate::routes::tickets::tickets_router(ticket_state);
 
     // Organizer profile routes (Issue #486)
     let profile_routes = Router::new()

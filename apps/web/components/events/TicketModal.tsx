@@ -943,7 +943,7 @@ export function TicketModal({ isOpen, onClose, event, initialQuantity }: TicketM
               {/* ── Purchased success view ─────────────────────────────────── */}
               {view === "purchased" && purchasedTicket && (
                 <div className="p-8 sm:p-10 flex flex-col items-center text-center gap-8">
-                  <PurchaseSuccessAnimation active={view === "purchased"} />
+                  <PurchaseSuccessAnimation active={view === "purchased" && !!purchasedTicket.id} />
 
                   <div className="flex flex-col gap-2">
                     <h2 className="text-3xl font-bold text-black font-heading">Ticket Minted!</h2>
