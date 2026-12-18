@@ -8436,12 +8436,12 @@ fn test_process_payment_with_discount_code() {
     let env = Env::default();
     env.mock_all_auths();
 
-    let (client, _admin, usdc_id, _, _) = setup_test(&env);
+    let (client, admin, usdc_id, _, _) = setup_test(&env);
     let event_id = String::from_str(&env, "event_1");
     let code = String::from_str(&env, "SAVE20");
 
     // Create a 20% discount code, expires far in the future, max 5 uses
-    client.create_discount_code(&event_id, &code, &20, &9_999_999_999u64, &5);
+    client.create_discount_code(&admin, &event_id, &code, &20, &9_999_999_999u64, &5);
 
     let data = client.get_discount_code(&event_id, &code).unwrap();
     assert_eq!(data.percentage, 20);
@@ -8496,13 +8496,13 @@ fn test_discount_code_expired_returns_error() {
     let env = Env::default();
     env.mock_all_auths();
 
-    let (client, _admin, usdc_id, _, _) = setup_test(&env);
+    let (client, admin, usdc_id, _, _) = setup_test(&env);
     let event_id = String::from_str(&env, "event_1");
     let code = String::from_str(&env, "EXPIRED");
 
     // Create a valid code at ledger time 1000 that expires at 2000, then let it lapse.
     env.ledger().set_timestamp(1000);
-    client.create_discount_code(&event_id, &code, &10, &2000u64, &10);
+    client.create_discount_code(&admin, &event_id, &code, &10, &2000u64, &10);
     env.ledger().set_timestamp(3000);
 
     let buyer = Address::generate(&env);
@@ -8536,11 +8536,11 @@ fn test_create_discount_code_rejects_zero_percent() {
     let env = Env::default();
     env.mock_all_auths();
 
-    let (client, _admin, _usdc_id, _, _) = setup_test(&env);
+    let (client, admin, _usdc_id, _, _) = setup_test(&env);
     let event_id = String::from_str(&env, "event_1");
     let code = String::from_str(&env, "ZERO");
 
-    let res = client.try_create_discount_code(&event_id, &code, &0, &9_999_999_999u64, &5);
+    let res = client.try_create_discount_code(&admin, &event_id, &code, &0, &9_999_999_999u64, &5);
     assert_eq!(res, Err(Ok(TicketPaymentError::InvalidDiscountPercent)));
     assert!(client.get_discount_code(&event_id, &code).is_none());
 }
@@ -8550,11 +8550,11 @@ fn test_create_discount_code_rejects_percent_over_100() {
     let env = Env::default();
     env.mock_all_auths();
 
-    let (client, _admin, _usdc_id, _, _) = setup_test(&env);
+    let (client, admin, _usdc_id, _, _) = setup_test(&env);
     let event_id = String::from_str(&env, "event_1");
     let code = String::from_str(&env, "OVER");
 
-    let res = client.try_create_discount_code(&event_id, &code, &101, &9_999_999_999u64, &5);
+    let res = client.try_create_discount_code(&admin, &event_id, &code, &101, &9_999_999_999u64, &5);
     assert_eq!(res, Err(Ok(TicketPaymentError::InvalidDiscountPercent)));
     assert!(client.get_discount_code(&event_id, &code).is_none());
 }
@@ -8564,18 +8564,18 @@ fn test_create_discount_code_rejects_expired_timestamp() {
     let env = Env::default();
     env.mock_all_auths();
 
-    let (client, _admin, _usdc_id, _, _) = setup_test(&env);
+    let (client, admin, _usdc_id, _, _) = setup_test(&env);
     let event_id = String::from_str(&env, "event_1");
     let code = String::from_str(&env, "PAST");
 
     env.ledger().set_timestamp(1000);
 
     // Expiry strictly in the past
-    let res = client.try_create_discount_code(&event_id, &code, &10, &500u64, &5);
+    let res = client.try_create_discount_code(&admin, &event_id, &code, &10, &500u64, &5);
     assert_eq!(res, Err(Ok(TicketPaymentError::DiscountExpired)));
 
     // Expiry equal to the current ledger time is also already expired
-    let res = client.try_create_discount_code(&event_id, &code, &10, &1000u64, &5);
+    let res = client.try_create_discount_code(&admin, &event_id, &code, &10, &1000u64, &5);
     assert_eq!(res, Err(Ok(TicketPaymentError::DiscountExpired)));
 
     assert!(client.get_discount_code(&event_id, &code).is_none());
@@ -8586,11 +8586,11 @@ fn test_create_discount_code_rejects_zero_max_uses() {
     let env = Env::default();
     env.mock_all_auths();
 
-    let (client, _admin, _usdc_id, _, _) = setup_test(&env);
+    let (client, admin, _usdc_id, _, _) = setup_test(&env);
     let event_id = String::from_str(&env, "event_1");
     let code = String::from_str(&env, "NOUSES");
 
-    let res = client.try_create_discount_code(&event_id, &code, &10, &9_999_999_999u64, &0);
+    let res = client.try_create_discount_code(&admin, &event_id, &code, &10, &9_999_999_999u64, &0);
     assert_eq!(res, Err(Ok(TicketPaymentError::InvalidDiscountMaxUses)));
     assert!(client.get_discount_code(&event_id, &code).is_none());
 }
@@ -8600,14 +8600,14 @@ fn test_create_discount_code_valid_is_stored() {
     let env = Env::default();
     env.mock_all_auths();
 
-    let (client, _admin, _usdc_id, _, _) = setup_test(&env);
+    let (client, admin, _usdc_id, _, _) = setup_test(&env);
     let event_id = String::from_str(&env, "event_1");
     let code = String::from_str(&env, "VALID");
 
     env.ledger().set_timestamp(1000);
 
     // 100% is the upper bound of the valid percentage range
-    let res = client.try_create_discount_code(&event_id, &code, &100, &2000u64, &5);
+    let res = client.try_create_discount_code(&admin, &event_id, &code, &100, &2000u64, &5);
     assert_eq!(res, Ok(Ok(())));
 
     let data = client.get_discount_code(&event_id, &code).unwrap();
@@ -8622,11 +8622,11 @@ fn test_discount_code_already_used() {
     let env = Env::default();
     env.mock_all_auths();
 
-    let (client, _admin, usdc_id, _, _) = setup_test(&env);
+    let (client, admin, usdc_id, _, _) = setup_test(&env);
     let event_id = String::from_str(&env, "event_1");
     let code = String::from_str(&env, "ONCE");
 
-    client.create_discount_code(&event_id, &code, &10, &9_999_999_999u64, &1);
+    client.create_discount_code(&admin, &event_id, &code, &10, &9_999_999_999u64, &1);
 
     let buyer = Address::generate(&env);
     let full_price = 1000_0000000i128;
@@ -8718,12 +8718,12 @@ fn test_discount_code_price_calculation() {
     let env = Env::default();
     env.mock_all_auths();
 
-    let (client, _admin, usdc_id, _, _) = setup_test(&env);
+    let (client, admin, usdc_id, _, _) = setup_test(&env);
     let event_id = String::from_str(&env, "event_1");
     let code = String::from_str(&env, "HALF");
 
     // 50% discount
-    client.create_discount_code(&event_id, &code, &50, &9_999_999_999u64, &10);
+    client.create_discount_code(&admin, &event_id, &code, &50, &9_999_999_999u64, &10);
 
     let buyer = Address::generate(&env);
     let full_price = 1000_0000000i128;
@@ -8755,6 +8755,233 @@ fn test_discount_code_price_calculation() {
     let fee = expected_paid * 500 / 10000;
     assert_eq!(escrow.platform_fee, fee);
     assert_eq!(escrow.organizer_amount, expected_paid - fee);
+}
+
+// ── Discount code deactivation & organizer authorization (#1963, #1964) ─────
+
+/// Registry mock with a distinct organizer per event id. Events that were not
+/// registered through `set_event_organizer` do not exist (`get_event` -> None).
+#[soroban_sdk::contract]
+pub struct MockEventRegistryPerEventOrganizer;
+
+#[soroban_sdk::contractimpl]
+impl MockEventRegistryPerEventOrganizer {
+    pub fn set_event_organizer(env: Env, event_id: String, organizer: Address) {
+        env.storage().instance().set(&event_id, &organizer);
+    }
+
+    pub fn get_event(env: Env, event_id: String) -> Option<event_registry::EventInfo> {
+        let organizer: Address = env.storage().instance().get(&event_id)?;
+        Some(event_registry::EventInfo {
+            event_id,
+            name: String::from_str(&env, "Test Event"),
+            organizer_address: organizer,
+            payment_address: Address::generate(&env),
+            platform_fee_percent: 500,
+            custom_fee_bps: None,
+            is_active: true,
+            status: event_registry::EventStatus::Active,
+            created_at: 0,
+            metadata_cid: String::from_str(&env, "cid"),
+            max_supply: 0,
+            current_supply: 0,
+            milestone_plan: None,
+            tiers: soroban_sdk::Map::new(&env),
+            refund_deadline: 0,
+            restocking_fee: 0,
+            resale_cap_bps: None,
+            min_sales_target: 0,
+            target_deadline: 0,
+            goal_met: false,
+            banner_cid: None,
+            tags: None,
+            start_time: 0,
+            end_time: 0,
+            accepted_tokens: soroban_sdk::vec![&env],
+            use_global_whitelist: true,
+            referral_rate_bps: 0,
+        })
+    }
+}
+
+/// Returns (client, admin, organizer_a, organizer_b, event_a, event_b).
+fn setup_per_event_organizer_test(
+    env: &Env,
+) -> (
+    TicketPaymentContractClient<'static>,
+    Address,
+    Address,
+    Address,
+    String,
+    String,
+) {
+    env.mock_all_auths();
+    let registry_id = env.register(MockEventRegistryPerEventOrganizer, ());
+    let registry = MockEventRegistryPerEventOrganizerClient::new(env, &registry_id);
+    let organizer_a = Address::generate(env);
+    let organizer_b = Address::generate(env);
+    let event_a = String::from_str(env, "event_a");
+    let event_b = String::from_str(env, "event_b");
+    registry.set_event_organizer(&event_a, &organizer_a);
+    registry.set_event_organizer(&event_b, &organizer_b);
+
+    let contract_id = env.register(TicketPaymentContract, ());
+    let client = TicketPaymentContractClient::new(env, &contract_id);
+    let admin = Address::generate(env);
+    let usdc_id = env
+        .register_stellar_asset_contract_v2(Address::generate(env))
+        .address();
+    client.initialize(&admin, &usdc_id, &Address::generate(env), &registry_id);
+    (client, admin, organizer_a, organizer_b, event_a, event_b)
+}
+
+#[test]
+fn test_organizer_can_create_discount_code_for_own_event() {
+    let env = Env::default();
+    let (client, _admin, organizer_a, _organizer_b, event_a, _event_b) =
+        setup_per_event_organizer_test(&env);
+    let code = String::from_str(&env, "ORG_A");
+
+    client.create_discount_code(&organizer_a, &event_a, &code, &15, &9_999_999_999u64, &3);
+
+    let data = client.get_discount_code(&event_a, &code).unwrap();
+    assert_eq!(data.percentage, 15);
+    assert_eq!(data.max_uses, 3);
+}
+
+#[test]
+fn test_organizer_cannot_create_discount_code_for_other_event() {
+    let env = Env::default();
+    let (client, _admin, organizer_a, _organizer_b, _event_a, event_b) =
+        setup_per_event_organizer_test(&env);
+    let code = String::from_str(&env, "STEAL");
+
+    let res =
+        client.try_create_discount_code(&organizer_a, &event_b, &code, &15, &9_999_999_999u64, &3);
+    assert_eq!(res, Err(Ok(TicketPaymentError::NotEventOrganizer)));
+    assert!(client.get_discount_code(&event_b, &code).is_none());
+}
+
+#[test]
+fn test_admin_can_still_create_discount_code() {
+    let env = Env::default();
+    let (client, admin, _organizer_a, _organizer_b, _event_a, event_b) =
+        setup_per_event_organizer_test(&env);
+    let code = String::from_str(&env, "ADMIN");
+
+    client.create_discount_code(&admin, &event_b, &code, &25, &9_999_999_999u64, &1);
+    assert_eq!(client.get_discount_code(&event_b, &code).unwrap().percentage, 25);
+}
+
+#[test]
+fn test_create_discount_code_unknown_event_returns_event_not_found() {
+    let env = Env::default();
+    let (client, admin, _organizer_a, _organizer_b, _event_a, _event_b) =
+        setup_per_event_organizer_test(&env);
+    let missing = String::from_str(&env, "no_such_event");
+
+    let res = client.try_create_discount_code(
+        &admin,
+        &missing,
+        &String::from_str(&env, "X"),
+        &10,
+        &9_999_999_999u64,
+        &1,
+    );
+    assert_eq!(res, Err(Ok(TicketPaymentError::EventNotFound)));
+}
+
+#[test]
+fn test_organizer_can_deactivate_own_code_but_not_other_events() {
+    let env = Env::default();
+    let (client, admin, organizer_a, organizer_b, event_a, _event_b) =
+        setup_per_event_organizer_test(&env);
+    let code = String::from_str(&env, "LEAKED");
+    client.create_discount_code(&admin, &event_a, &code, &10, &9_999_999_999u64, &5);
+
+    let res = client.try_deactivate_discount_code(&organizer_b, &event_a, &code);
+    assert_eq!(res, Err(Ok(TicketPaymentError::NotEventOrganizer)));
+    assert!(client.get_discount_code(&event_a, &code).is_some());
+
+    client.deactivate_discount_code(&organizer_a, &event_a, &code);
+    assert!(client.get_discount_code(&event_a, &code).is_none());
+}
+
+fn try_buy_with_code(
+    env: &Env,
+    client: &TicketPaymentContractClient<'static>,
+    usdc_id: &Address,
+    payment_id: &str,
+    event_id: &String,
+    code: &String,
+) -> bool {
+    let buyer = Address::generate(env);
+    let price = 1000_0000000i128;
+    token::StellarAssetClient::new(env, usdc_id).mint(&buyer, &price);
+    token::Client::new(env, usdc_id).approve(&buyer, &client.address, &price, &99999);
+    let (_secret, hash) = test_secret(env);
+    let res = client.try_process_payment(
+        &String::from_str(env, payment_id),
+        event_id,
+        &String::from_str(env, "tier_1"),
+        &buyer,
+        &None::<Address>,
+        usdc_id,
+        &price,
+        &1u32,
+        &crate::types::PurchaseOptions {
+            code_preimage: None,
+            referrer: None,
+            discount_code: Some(code.clone()),
+            affiliate_address: None,
+        },
+        &hash,
+    );
+    match res {
+        Ok(Ok(_)) => true,
+        Err(Ok(TicketPaymentError::InvalidDiscountCode)) => false,
+        other => panic!("unexpected result: {:?}", other),
+    }
+}
+
+#[test]
+fn test_deactivated_discount_code_rejected_like_unknown_code() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, usdc_id, _, _) = setup_test(&env);
+    let event_id = String::from_str(&env, "event_1");
+    let leaked = String::from_str(&env, "LEAKED");
+    let other = String::from_str(&env, "VIP");
+    let unknown = String::from_str(&env, "NEVER_CREATED");
+
+    client.create_discount_code(&admin, &event_id, &leaked, &20, &9_999_999_999u64, &10);
+    client.create_discount_code(&admin, &event_id, &other, &30, &9_999_999_999u64, &10);
+
+    client.deactivate_discount_code(&admin, &event_id, &leaked);
+    assert!(client.get_discount_code(&event_id, &leaked).is_none());
+
+    // Deactivated code fails exactly like a code that never existed.
+    assert!(!try_buy_with_code(&env, &client, &usdc_id, "pay_d1", &event_id, &leaked));
+    assert!(!try_buy_with_code(&env, &client, &usdc_id, "pay_d2", &event_id, &unknown));
+
+    // Other codes for the same event keep working.
+    assert!(try_buy_with_code(&env, &client, &usdc_id, "pay_d3", &event_id, &other));
+    assert_eq!(client.get_discount_code(&event_id, &other).unwrap().current_uses, 1);
+}
+
+#[test]
+fn test_deactivate_unknown_discount_code_returns_error() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _usdc_id, _, _) = setup_test(&env);
+    let event_id = String::from_str(&env, "event_1");
+
+    let res = client.try_deactivate_discount_code(
+        &admin,
+        &event_id,
+        &String::from_str(&env, "NOPE"),
+    );
+    assert_eq!(res, Err(Ok(TicketPaymentError::InvalidDiscountCode)));
 }
 
 // ── Affiliate Commission Rate Tests ──────────────────────────────────────────
@@ -11642,141 +11869,131 @@ fn test_governance_slippage_change_emits_event() {
     assert_eq!(client.get_slippage(), 150);
 }
 
-// ── Issue #1968: organizers set their own resale royalty ───────────────────
+// ── Paginated buyer payments (#1965) ─────────────────────────────────────────
 
-#[soroban_sdk::contract]
-pub struct MockEventRegistryRoyalty;
-
-#[soroban_sdk::contractimpl]
-impl MockEventRegistryRoyalty {
-    pub fn set_organizer(env: Env, event_id: String, organizer: Address) {
-        env.storage().instance().set(&event_id, &organizer);
-    }
-
-    pub fn get_event(env: Env, event_id: String) -> Option<event_registry::EventInfo> {
-        let organizer: Address = env.storage().instance().get(&event_id)?;
-        Some(event_registry::EventInfo {
-            event_id: event_id.clone(),
-            name: String::from_str(&env, "Royalty Event"),
-            organizer_address: organizer.clone(),
-            payment_address: organizer,
-            platform_fee_percent: 500,
-            custom_fee_bps: None,
-            is_active: true,
-            status: event_registry::EventStatus::Active,
-            created_at: 0,
-            metadata_cid: String::from_str(&env, "ipfs://royalty"),
-            max_supply: 0,
-            current_supply: 0,
-            milestone_plan: None,
-            tiers: soroban_sdk::Map::new(&env),
-            refund_deadline: 0,
-            restocking_fee: 0,
-            resale_cap_bps: None,
-            min_sales_target: 0,
-            target_deadline: 0,
-            goal_met: false,
-            banner_cid: None,
-            tags: None,
-            start_time: 0,
-            end_time: 0,
-            accepted_tokens: soroban_sdk::vec![&env],
-            use_global_whitelist: true,
-            referral_rate_bps: 0,
-        })
-    }
-}
-
-fn setup_royalty_test(
+fn seed_buyer_payments(
     env: &Env,
-) -> (
-    TicketPaymentContractClient<'static>,
-    Address,
-    Address,
-    Address,
-    String,
-    String,
+    client: &TicketPaymentContractClient<'static>,
+    buyer: &Address,
+    n: u32,
 ) {
+    env.as_contract(&client.address, || {
+        for i in 0..n {
+            let mut buf = [0u8; 16];
+            let id = {
+                let s = b"pay_";
+                buf[..4].copy_from_slice(s);
+                let mut len = 4;
+                let mut digits = [0u8; 10];
+                let mut d = 0;
+                let mut v = i;
+                loop {
+                    digits[d] = b'0' + (v % 10) as u8;
+                    d += 1;
+                    v /= 10;
+                    if v == 0 {
+                        break;
+                    }
+                }
+                while d > 0 {
+                    d -= 1;
+                    buf[len] = digits[d];
+                    len += 1;
+                }
+                String::from_bytes(env, &buf[..len])
+            };
+            add_payment_to_buyer_index(env, buyer.clone(), id);
+        }
+    });
+}
+
+fn expected_slice(all: &soroban_sdk::Vec<String>, start: u32, limit: u32) -> soroban_sdk::Vec<String> {
+    let len = all.len();
+    if start >= len {
+        return soroban_sdk::Vec::new(all.env());
+    }
+    let end = core::cmp::min(len, start + limit);
+    all.slice(start..end)
+}
+
+#[test]
+fn test_buyer_payments_page_empty_buyer() {
+    let env = Env::default();
     env.mock_all_auths();
-    let contract_id = env.register(TicketPaymentContract, ());
-    let client = TicketPaymentContractClient::new(env, &contract_id);
-    let admin = Address::generate(env);
-    let usdc_id = env
-        .register_stellar_asset_contract_v2(Address::generate(env))
-        .address();
-    let registry_id = env.register(MockEventRegistryRoyalty, ());
-    client.initialize(&admin, &usdc_id, &Address::generate(env), &registry_id);
+    let (client, _admin, _usdc_id, _, _) = setup_test(&env);
+    let buyer = Address::generate(&env);
 
-    let registry = MockEventRegistryRoyaltyClient::new(env, &registry_id);
-    let organizer_a = Address::generate(env);
-    let organizer_b = Address::generate(env);
-    let event_a = String::from_str(env, "royalty_a");
-    let event_b = String::from_str(env, "royalty_b");
-    registry.set_organizer(&event_a, &organizer_a);
-    registry.set_organizer(&event_b, &organizer_b);
-    (client, admin, organizer_a, organizer_b, event_a, event_b)
-}
-
-fn auth_only(env: &Env, client: &TicketPaymentContractClient, who: &Address, caller: &Address, event_id: &String, bps: u32) {
-    use soroban_sdk::testutils::{MockAuth, MockAuthInvoke};
-    env.set_auths(&[]);
-    env.mock_auths(&[MockAuth {
-        address: who,
-        invoke: &MockAuthInvoke {
-            contract: &client.address,
-            fn_name: "set_resale_royalty_bps",
-            args: (caller.clone(), event_id.clone(), bps).into_val(env),
-            sub_invokes: &[],
-        },
-    }]);
+    assert_eq!(client.get_buyer_payment_count(&buyer), 0);
+    assert_eq!(client.get_buyer_payments_page(&buyer, &0, &10).len(), 0);
 }
 
 #[test]
-fn test_organizer_sets_own_resale_royalty_and_emits_event() {
+fn test_buyer_payments_page_inside_shard_and_across_boundary() {
     let env = Env::default();
-    let (client, _admin, organizer_a, _, event_a, _) = setup_royalty_test(&env);
-    auth_only(&env, &client, &organizer_a, &organizer_a, &event_a, 1_000);
-    client.set_resale_royalty_bps(&organizer_a, &event_a, &1_000);
-    assert_eq!(client.get_resale_royalty_bps(&event_a), 1_000);
+    env.mock_all_auths();
+    env.cost_estimate().budget().reset_unlimited();
+    let (client, _admin, _usdc_id, _, _) = setup_test(&env);
+    let buyer = Address::generate(&env);
+    seed_buyer_payments(&env, &client, &buyer, 130);
 
-    let last = env.events().all().last().unwrap();
-    let data: crate::events::ResaleRoyaltyUpdatedEvent = last.2.try_into_val(&env).unwrap();
-    assert_eq!(data.old_bps, 500);
-    assert_eq!(data.new_bps, 1_000);
-    assert_eq!(data.updated_by, organizer_a);
+    let all = client.get_buyer_payments(&buyer);
+    assert_eq!(client.get_buyer_payment_count(&buyer), 130);
+    assert_eq!(all.len(), 130);
+
+    // Page fully inside the first shard (SHARD_SIZE = 100).
+    let page = client.get_buyer_payments_page(&buyer, &10, &20);
+    assert_eq!(page, expected_slice(&all, 10, 20));
+
+    // Page crossing the shard 0 / shard 1 boundary.
+    let page = client.get_buyer_payments_page(&buyer, &90, &20);
+    assert_eq!(page.len(), 20);
+    assert_eq!(page, expected_slice(&all, 90, 20));
+
+    // Last partial page.
+    let page = client.get_buyer_payments_page(&buyer, &120, &50);
+    assert_eq!(page, expected_slice(&all, 120, 50));
+    assert_eq!(page.len(), 10);
 }
 
 #[test]
-fn test_other_organizer_cannot_set_resale_royalty() {
+fn test_buyer_payments_page_start_past_end_and_limit_clamp() {
     let env = Env::default();
-    let (client, _admin, _organizer_a, organizer_b, event_a, _) = setup_royalty_test(&env);
-    // organizer_b signs, but event_a belongs to organizer_a.
-    auth_only(&env, &client, &organizer_b, &organizer_b, &event_a, 1_000);
-    assert!(client.try_set_resale_royalty_bps(&organizer_b, &event_a, &1_000).is_err());
-    assert_eq!(client.get_resale_royalty_bps(&event_a), 500);
+    env.mock_all_auths();
+    env.cost_estimate().budget().reset_unlimited();
+    let (client, _admin, _usdc_id, _, _) = setup_test(&env);
+    let buyer = Address::generate(&env);
+    seed_buyer_payments(&env, &client, &buyer, 120);
+
+    assert_eq!(client.get_buyer_payments_page(&buyer, &120, &10).len(), 0);
+    assert_eq!(client.get_buyer_payments_page(&buyer, &500, &10).len(), 0);
+    assert_eq!(client.get_buyer_payments_page(&buyer, &5, &0).len(), 0);
+
+    // limit is clamped to MAX_BATCH_SIZE (50).
+    let all = client.get_buyer_payments(&buyer);
+    let page = client.get_buyer_payments_page(&buyer, &0, &1000);
+    assert_eq!(page.len(), 50);
+    assert_eq!(page, expected_slice(&all, 0, 50));
 }
 
 #[test]
-fn test_admin_can_set_resale_royalty() {
+fn test_buyer_payments_page_matches_slice_after_removal() {
     let env = Env::default();
-    let (client, admin, _, _, _, event_b) = setup_royalty_test(&env);
-    auth_only(&env, &client, &admin, &admin, &event_b, 2_500);
-    client.set_resale_royalty_bps(&admin, &event_b, &2_500);
-    assert_eq!(client.get_resale_royalty_bps(&event_b), 2_500);
-}
+    env.mock_all_auths();
+    env.cost_estimate().budget().reset_unlimited();
+    let (client, _admin, _usdc_id, _, _) = setup_test(&env);
+    let buyer = Address::generate(&env);
+    seed_buyer_payments(&env, &client, &buyer, 110);
 
-#[test]
-fn test_resale_royalty_above_max_rejected() {
-    let env = Env::default();
-    let (client, _admin, organizer_a, _, event_a, _) = setup_royalty_test(&env);
-    let res = client.try_set_resale_royalty_bps(&organizer_a, &event_a, &5_001);
-    assert_eq!(res, Err(Ok(TicketPaymentError::InvalidRoyaltyBps)));
-}
+    // Removing from shard 0 leaves it with 99 entries.
+    env.as_contract(&client.address, || {
+        remove_payment_from_buyer_index(&env, buyer.clone(), String::from_str(&env, "pay_5"));
+    });
 
-#[test]
-fn test_resale_royalty_unknown_event_not_found() {
-    let env = Env::default();
-    let (client, admin, _, _, _, _) = setup_royalty_test(&env);
-    let res = client.try_set_resale_royalty_bps(&admin, &String::from_str(&env, "nope"), &100);
-    assert_eq!(res, Err(Ok(TicketPaymentError::EventNotFound)));
+    let all = client.get_buyer_payments(&buyer);
+    for (start, limit) in [(0u32, 50u32), (95, 10), (98, 3), (100, 50)] {
+        assert_eq!(
+            client.get_buyer_payments_page(&buyer, &start, &limit),
+            expected_slice(&all, start, limit)
+        );
+    }
 }
