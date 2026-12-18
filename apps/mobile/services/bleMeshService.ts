@@ -50,12 +50,38 @@ export interface BlePeripheral {
   onLogRequested(handler: () => string): void;
 }
 
+/** Sync status for the queue UI. */
+export type SyncStatus = 'idle' | 'syncing' | 'success' | 'failed';
+
+/** Queue status snapshot for the gate scanner UI. */
+export interface QueueStatus {
+  /** Number of unsynced records currently held. */
+  pendingCount: number;
+  /** Unix milliseconds of the last successful gateway flush. */
+  lastSyncedAt: number | null;
+  /** Current sync status. */
+  syncStatus: SyncStatus;
+  /** Error message if the last sync attempt failed. */
+  lastError: string | null;
+  /** Whether a sync attempt is in progress. */
+  isSyncing: boolean;
+}
+
 export class BleMeshService {
   private readonly central = new BleManager();
   private readonly log = new Map<string, CheckInRecord>();
   private readonly peersHandledThisTick = new Set<string>();
   private scanning = false;
   private gossipTimer: ReturnType<typeof setInterval> | null = null;
+
+  /** Last successful gateway flush timestamp. */
+  private lastSyncedAt: number | null = null;
+  /** Current sync status for UI. */
+  private syncStatus: SyncStatus = 'idle';
+  /** Last error message from a failed sync attempt. */
+  private lastError: string | null = null;
+  /** Whether a flush is currently in progress. */
+  private isSyncing = false;
 
   constructor(
     private readonly scannerId: string,
@@ -104,6 +130,39 @@ export class BleMeshService {
   /** How many unsynced records this device currently holds (for the UI). */
   get pendingCount(): number {
     return this.log.size;
+  }
+
+  /** Returns a snapshot of the current queue status for the UI. */
+  getQueueStatus(): QueueStatus {
+    return {
+      pendingCount: this.log.size,
+      lastSyncedAt: this.lastSyncedAt,
+      syncStatus: this.syncStatus,
+      lastError: this.lastError,
+      isSyncing: this.isSyncing,
+    };
+  }
+
+  /** Manually triggers a gateway flush attempt. Returns true if the flush was attempted. */
+  async flushNow(gateId: string): Promise<boolean> {
+    if (this.log.size === 0) return false;
+    if (this.isSyncing) return false;
+
+    this.isSyncing = true;
+    this.syncStatus = 'syncing';
+    this.lastError = null;
+
+    try {
+      await this.tryFlushToGateway(gateId);
+      this.syncStatus = 'success';
+      return true;
+    } catch (e) {
+      this.syncStatus = 'failed';
+      this.lastError = e instanceof Error ? e.message : 'Sync failed';
+      return false;
+    } finally {
+      this.isSyncing = false;
+    }
   }
 
   private onPeerDiscovered(error: Error | null, device: Device | null): void {
@@ -156,7 +215,12 @@ export class BleMeshService {
 
     const records = Array.from(this.log.values());
     const flushedIds = await postCheckInBatch(gateId, records);
-    flushedIds.forEach((id) => this.log.delete(id));
+    if (flushedIds.length > 0) {
+      flushedIds.forEach((id) => this.log.delete(id));
+      this.lastSyncedAt = Date.now();
+      this.syncStatus = 'success';
+      this.lastError = null;
+    }
   }
 
   private serializeLog(): string {

@@ -2,6 +2,10 @@ import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { TicketModal } from "@/components/events/TicketModal";
 
+vi.mock("@/hooks/useAuth", () => ({
+  useAuth: () => ({ walletAddress: "GTESTWALLETPROMO" }),
+}));
+
 const mockEvent = {
   id: "evt-123",
   title: "Stellar Developer Summit",

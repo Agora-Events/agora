@@ -2620,14 +2620,54 @@ impl TicketPaymentContract {
     }
 
     /// Sets the resale royalty percentage (in basis points) for an event.
-    /// Only the contract admin may call this.
+    ///
+    /// Callable by the event's organizer (looked up through the event
+    /// registry, same as `set_transfer_fee`) or by the contract admin.
+    /// `caller` must authorize the call. Values above
+    /// `MAX_RESALE_ROYALTY_BPS` are rejected. Emits `ResaleRoyaltyUpdated`
+    /// with the old and new value.
     pub fn set_resale_royalty_bps(
         env: Env,
+        caller: Address,
         event_id: String,
         bps: u32,
     ) -> Result<(), TicketPaymentError> {
-        require_admin(&env)?;
-        crate::resale::set_resale_royalty_bps(&env, event_id, bps)
+        if !is_initialized(&env) {
+            return Err(TicketPaymentError::NotInitialized);
+        }
+
+        let event_registry_addr = get_event_registry(&env);
+        let registry_client = event_registry::Client::new(&env, &event_registry_addr);
+        let event_info = match registry_client.try_get_event(&event_id) {
+            Ok(Ok(Some(info))) => info,
+            _ => return Err(TicketPaymentError::EventNotFound),
+        };
+
+        let admin = get_admin(&env).ok_or(TicketPaymentError::NotInitialized)?;
+        if caller == admin {
+            admin.require_auth();
+        } else {
+            // Any non-admin caller must be this event's organizer: requiring
+            // the organizer's auth rejects other organizers and strangers.
+            event_info.organizer_address.require_auth();
+        }
+
+        let old_bps = crate::resale::get_resale_royalty_bps(&env, event_id.clone());
+        crate::resale::set_resale_royalty_bps(&env, event_id.clone(), bps)?;
+
+        #[allow(deprecated)]
+        env.events().publish(
+            (AgoraEvent::ResaleRoyaltyUpdated,),
+            crate::events::ResaleRoyaltyUpdatedEvent {
+                event_id,
+                old_bps,
+                new_bps: bps,
+                updated_by: caller,
+                timestamp: env.ledger().timestamp(),
+            },
+        );
+
+        Ok(())
     }
 
     /// Returns the resale royalty percentage (in basis points) for an event.

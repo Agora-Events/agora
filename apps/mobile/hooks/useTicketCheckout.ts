@@ -53,6 +53,8 @@ interface CheckoutState {
   steps: CheckoutStep[];
   errorMessage: string | null;
   receipt: CheckoutReceipt | null;
+  /** The successful on-chain payment attempt, stored to enable safe retry of recording. */
+  paymentAttempt: PaymentAttemptState | null;
 }
 
 type CheckoutAction =
@@ -61,7 +63,10 @@ type CheckoutAction =
   | { type: 'STEP_ACTIVE'; stepId: CheckoutStepId; detail?: string }
   | { type: 'STEP_DONE'; stepId: CheckoutStepId }
   | { type: 'FAILURE'; stepId: CheckoutStepId | null; message: string }
-  | { type: 'SUCCESS'; receipt: CheckoutReceipt };
+  | { type: 'SUCCESS'; receipt: CheckoutReceipt }
+  | { type: 'PAYMENT_COMPLETED'; attempt: PaymentAttemptState }
+  | { type: 'RETRY_RECORDING' }
+  | { type: 'RECORDING_SUCCEEDED'; ticketId: string };
 
 function buildInitialSteps(): CheckoutStep[] {
   return CHECKOUT_STEP_ORDER.map((id) => ({
@@ -74,10 +79,10 @@ function buildInitialSteps(): CheckoutStep[] {
 function checkoutReducer(state: CheckoutState, action: CheckoutAction): CheckoutState {
   switch (action.type) {
     case 'RESET':
-      return { phase: 'idle', steps: buildInitialSteps(), errorMessage: null, receipt: null };
+      return { phase: 'idle', steps: buildInitialSteps(), errorMessage: null, receipt: null, paymentAttempt: null };
 
     case 'START':
-      return { phase: 'in-progress', steps: buildInitialSteps(), errorMessage: null, receipt: null };
+      return { phase: 'in-progress', steps: buildInitialSteps(), errorMessage: null, receipt: null, paymentAttempt: null };
 
     case 'STEP_ACTIVE':
       return {
@@ -133,6 +138,35 @@ function checkoutReducer(state: CheckoutState, action: CheckoutAction): Checkout
         steps: state.steps.map((step) => ({ ...step, status: 'done' as const, detail: undefined })),
       };
 
+    case 'PAYMENT_COMPLETED':
+      return {
+        ...state,
+        paymentAttempt: action.attempt,
+      };
+
+    case 'RETRY_RECORDING': {
+      const attempt = state.paymentAttempt;
+      if (!attempt) return state;
+      return {
+        ...state,
+        phase: 'in-progress',
+        errorMessage: null,
+        steps: state.steps.map((step) =>
+          step.id === 'record-purchase' ? { ...step, status: 'active', detail: 'Retrying receipt recording...' } : step
+        ),
+      };
+    }
+
+    case 'RECORDING_SUCCEEDED': {
+      const attempt = state.paymentAttempt;
+      if (!attempt) return state;
+      return {
+        ...state,
+        phase: 'success',
+        errorMessage: null,
+      };
+    }
+
     default:
       return state;
   }
@@ -153,6 +187,19 @@ export interface StartCheckoutParams {
   grantToken?: string | null;
 }
 
+/** Internal state for tracking a payment attempt to enable safe retries. */
+interface PaymentAttemptState {
+  paymentId: string;
+  approvalTxHash: string;
+  paymentTxHash: string;
+  buyerPublicKey: string;
+  totalPaidUsdc: number;
+  checkInSecret: Uint8Array;
+  recorded: boolean;
+  /** Params needed to retry recording without re-running the on-chain payment. */
+  checkoutParams: Pick<StartCheckoutParams, 'eventId' | 'tierId' | 'quantity' | 'unitPriceUsdc' | 'eventTitle' | 'tierName' | 'recipientAddress' | 'grantToken'>;
+}
+
 export interface UseTicketCheckoutResult {
   phase: CheckoutPhase;
   steps: CheckoutStep[];
@@ -160,6 +207,7 @@ export interface UseTicketCheckoutResult {
   receipt: CheckoutReceipt | null;
   isSubmitting: boolean;
   startCheckout: (params: StartCheckoutParams) => Promise<void>;
+  retryRecording: () => Promise<void>;
   reset: () => void;
 }
 
@@ -182,110 +230,159 @@ export function useTicketCheckout(): UseTicketCheckoutResult {
     steps: buildInitialSteps(),
     errorMessage: null,
     receipt: null,
+    paymentAttempt: null,
   }));
 
   // Guards against a second concurrent checkout attempt (e.g. rage-tapping
   // the confirm button) racing the same hook instance.
   const inFlightRef = useRef(false);
 
-  const startCheckout = useCallback(async (params: StartCheckoutParams) => {
-    if (inFlightRef.current) return;
-    inFlightRef.current = true;
-    dispatch({ type: 'START' });
-
-    try {
-      const purchaseResult = await purchaseTickets({
-        eventId: params.eventId,
-        tierId: params.tierId,
-        quantity: params.quantity,
-        unitPriceUsdc: params.unitPriceUsdc,
-        recipientAddress: params.recipientAddress,
-        onProgress: (event) => {
-          const stepId = stageToStepId(event.stage);
-          const detail =
-            event.attempt && event.maxAttempts
-              ? `Attempt ${event.attempt} of ${event.maxAttempts}...`
-              : undefined;
-          dispatch({ type: 'STEP_ACTIVE', stepId, detail });
-        },
-      });
-
-      // Best-effort local persistence of the check-in secret; a failure here
-      // must not fail the whole checkout since the payment already confirmed
-      // on-chain — the buyer can still view their ticket without a working
-      // dynamic QR fallback.
-      try {
-        await SecureStore.setItemAsync(
-          `${CHECK_IN_SECRET_STORAGE_PREFIX}${purchaseResult.paymentId}`,
-          Buffer.from(purchaseResult.checkInSecret).toString('base64'),
-          { keychainService: 'agora_stellar_wallet' }
-        );
-      } catch {
-        // Ignore — see comment above.
-      }
-
-      dispatch({ type: 'STEP_DONE', stepId: 'confirm-payment' });
-      dispatch({ type: 'STEP_ACTIVE', stepId: 'record-purchase' });
+  const attemptRecording = useCallback(
+    async (attempt: PaymentAttemptState) => {
+      const params = attempt.checkoutParams;
+      dispatch({ type: 'STEP_ACTIVE', stepId: 'record-purchase', detail: 'Recording receipt...' });
 
       const totals = computeOrderTotals({
         unitPriceUsdc: params.unitPriceUsdc,
         quantity: params.quantity,
       });
 
-      let ticketId = purchaseResult.paymentId;
       try {
         const recorded = await recordTicketPurchase({
           eventId: params.eventId,
           tierId: params.tierId,
           quantity: params.quantity,
-          buyerWallet: purchaseResult.buyerPublicKey,
+          buyerWallet: attempt.buyerPublicKey,
           recipientWallet: params.recipientAddress ?? undefined,
           unitPriceUsdc: params.unitPriceUsdc,
-          totalPaidUsdc: purchaseResult.totalPaidUsdc,
-          paymentId: purchaseResult.paymentId,
-          approvalTxHash: purchaseResult.approvalTxHash,
-          paymentTxHash: purchaseResult.paymentTxHash,
+          totalPaidUsdc: attempt.totalPaidUsdc,
+          paymentId: attempt.paymentId,
+          approvalTxHash: attempt.approvalTxHash,
+          paymentTxHash: attempt.paymentTxHash,
         });
-        ticketId = recorded.ticketId;
-      } catch (_recordError) {
-        // The purchase is fully confirmed on-chain at this point — losing the
-        // backend write is a data-sync problem, not a failed purchase. Surface
-        // a receipt anyway so the buyer isn't told their money vanished, but
-        // note the sync issue in the step detail for support/debugging.
-        dispatch({
-          type: 'STEP_ACTIVE',
-          stepId: 'record-purchase',
-          detail: 'Payment confirmed on-chain, but the receipt could not be saved yet. It will sync automatically.',
-        });
-      }
 
-      dispatch({
-        type: 'SUCCESS',
-        receipt: {
-          ticketId,
-          paymentId: purchaseResult.paymentId,
+        dispatch({ type: 'STEP_DONE', stepId: 'record-purchase' });
+
+        const receipt: CheckoutReceipt = {
+          ticketId: recorded.ticketId,
+          paymentId: attempt.paymentId,
           eventId: params.eventId,
           eventTitle: params.eventTitle,
           tierName: params.tierName,
           quantity: params.quantity,
           unitPriceUsdc: params.unitPriceUsdc,
           platformFeeUsdc: totals.estimatedPlatformFeeUsdc,
-          totalPaidUsdc: purchaseResult.totalPaidUsdc,
+          totalPaidUsdc: attempt.totalPaidUsdc,
+          approvalTxHash: attempt.approvalTxHash,
+          paymentTxHash: attempt.paymentTxHash,
+          buyerPublicKey: attempt.buyerPublicKey,
+          completedAt: new Date().toISOString(),
+          grantToken: params.grantToken ?? undefined,
+        };
+
+        dispatch({ type: 'SUCCESS', receipt });
+      } catch (recordError) {
+        // Recording failed but payment succeeded on-chain. Keep the payment attempt
+        // stored so the user can retry just the recording step without re-paying.
+        dispatch({
+          type: 'STEP_ACTIVE',
+          stepId: 'record-purchase',
+          detail: 'Payment confirmed on-chain, but the receipt could not be saved yet. Tap "Retry" to try again.',
+        });
+        dispatch({ type: 'FAILURE', stepId: 'record-purchase', message: 'Could not save receipt. Your payment was successful on-chain.' });
+      }
+    },
+    []
+  );
+
+  const startCheckout = useCallback(
+    async (params: StartCheckoutParams) => {
+      if (inFlightRef.current) return;
+      inFlightRef.current = true;
+      dispatch({ type: 'START' });
+
+      try {
+        const purchaseResult = await purchaseTickets({
+          eventId: params.eventId,
+          tierId: params.tierId,
+          quantity: params.quantity,
+          unitPriceUsdc: params.unitPriceUsdc,
+          recipientAddress: params.recipientAddress,
+          onProgress: (event) => {
+            const stepId = stageToStepId(event.stage);
+            const detail =
+              event.attempt && event.maxAttempts
+                ? `Attempt ${event.attempt} of ${event.maxAttempts}...`
+                : undefined;
+            dispatch({ type: 'STEP_ACTIVE', stepId, detail });
+          },
+        });
+
+        // Best-effort local persistence of the check-in secret; a failure here
+        // must not fail the whole checkout since the payment already confirmed
+        // on-chain — the buyer can still view their ticket without a working
+        // dynamic QR fallback.
+        try {
+          await SecureStore.setItemAsync(
+            `${CHECK_IN_SECRET_STORAGE_PREFIX}${purchaseResult.paymentId}`,
+            Buffer.from(purchaseResult.checkInSecret).toString('base64'),
+            { keychainService: 'agora_stellar_wallet' }
+          );
+        } catch {
+          // Ignore — see comment above.
+        }
+
+        dispatch({ type: 'STEP_DONE', stepId: 'confirm-payment' });
+
+        // Store the successful on-chain payment attempt for safe retry of recording
+        const attempt: PaymentAttemptState = {
+          paymentId: purchaseResult.paymentId,
           approvalTxHash: purchaseResult.approvalTxHash,
           paymentTxHash: purchaseResult.paymentTxHash,
           buyerPublicKey: purchaseResult.buyerPublicKey,
-          completedAt: new Date().toISOString(),
-          grantToken: params.grantToken ?? undefined,
-        },
-      });
+          totalPaidUsdc: purchaseResult.totalPaidUsdc,
+          checkInSecret: purchaseResult.checkInSecret,
+          recorded: false,
+          checkoutParams: {
+            eventId: params.eventId,
+            tierId: params.tierId,
+            quantity: params.quantity,
+            unitPriceUsdc: params.unitPriceUsdc,
+            eventTitle: params.eventTitle,
+            tierName: params.tierName,
+            recipientAddress: params.recipientAddress,
+            grantToken: params.grantToken,
+          },
+        };
+        dispatch({ type: 'PAYMENT_COMPLETED', attempt });
+
+        await attemptRecording(attempt);
+      } catch (error) {
+        const message = describePurchaseFailure(error);
+        const stepId = (error as any)?.stage ? stageFromErrorStage((error as any).stage) : null;
+        dispatch({ type: 'FAILURE', stepId, message });
+      } finally {
+        inFlightRef.current = false;
+      }
+    },
+    [attemptRecording]
+  );
+
+  const retryRecording = useCallback(async () => {
+    const attempt = state.paymentAttempt;
+    if (!attempt || state.phase !== 'error') return;
+
+    inFlightRef.current = true;
+    dispatch({ type: 'RETRY_RECORDING' });
+
+    try {
+      await attemptRecording(attempt);
     } catch (error) {
-      const message = describePurchaseFailure(error);
-      const stepId = (error as any)?.stage ? stageFromErrorStage((error as any).stage) : null;
-      dispatch({ type: 'FAILURE', stepId, message });
+      // Error is handled inside attemptRecording
     } finally {
       inFlightRef.current = false;
     }
-  }, []);
+  }, [state.paymentAttempt, state.phase, attemptRecording]);
 
   const reset = useCallback(() => dispatch({ type: 'RESET' }), []);
 
@@ -297,9 +394,10 @@ export function useTicketCheckout(): UseTicketCheckoutResult {
       receipt: state.receipt,
       isSubmitting: state.phase === 'in-progress',
       startCheckout,
+      retryRecording,
       reset,
     }),
-    [state, startCheckout, reset]
+    [state, startCheckout, retryRecording, reset]
   );
 }
 
