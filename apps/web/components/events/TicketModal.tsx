@@ -218,11 +218,13 @@ export function TicketModal({ isOpen, onClose, event, initialQuantity }: TicketM
     }
   };
 
+  const isPurchaseInProgress = isPurchasing || isAddingTrustline;
+
   // Keyboard & scroll lock
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape" && !isPurchaseInProgress) onClose();
     };
     document.body.style.overflow = "hidden";
     window.addEventListener("keydown", handleKeyDown);
@@ -230,7 +232,7 @@ export function TicketModal({ isOpen, onClose, event, initialQuantity }: TicketM
       document.body.style.overflow = "";
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [isOpen, onClose]);
+  }, [isOpen, isPurchaseInProgress, onClose]);
 
   // ── Purchase handler ────────────────────────────────────────────────────────
   const handleConfirmPurchase = async () => {
@@ -433,7 +435,9 @@ export function TicketModal({ isOpen, onClose, event, initialQuantity }: TicketM
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            onClick={onClose}
+            onClick={() => {
+              if (!isPurchaseInProgress) onClose();
+            }}
             className="absolute inset-0 bg-black/60 backdrop-blur-md"
             aria-hidden="true"
           />
@@ -453,8 +457,14 @@ export function TicketModal({ isOpen, onClose, event, initialQuantity }: TicketM
             {/* Close button */}
             <button
               type="button"
-              onClick={onClose}
-              className="absolute top-6 right-6 w-10 h-10 rounded-full bg-white/50 hover:bg-white transition-colors flex items-center justify-center border border-black/5 z-20"
+              onClick={() => {
+                if (!isPurchaseInProgress) onClose();
+              }}
+              aria-disabled={isPurchaseInProgress}
+              title={isPurchaseInProgress ? "Purchase in progress" : undefined}
+              className={`absolute top-6 right-6 w-10 h-10 rounded-full bg-white/50 transition-colors flex items-center justify-center border border-black/5 z-20 ${
+                isPurchaseInProgress ? "opacity-50 cursor-not-allowed" : "hover:bg-white"
+              }`}
               aria-label="Close modal"
             >
               <X size={20} className="text-black" />

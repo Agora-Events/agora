@@ -10,67 +10,92 @@ export interface Article {
   summary?: string;
 }
 
-export const mockArticles: Article[] = [
-  {
-    slug: "what-is-agora",
-    title: "What is Agora?",
-    categorySlug: "getting-started",
-    content: "# What is Agora?\n\nAgora is a decentralized event management platform...\n\n## Getting Started\n\n1. Sign up for an account\n2. Create an event\n3. Sell tickets",
-  },
-  {
-    slug: "how-to-buy-tickets",
-    title: "How to Buy Tickets",
-    categorySlug: "buying-tickets",
-    content: "# How to Buy Tickets\n\nBuying tickets on Agora is simple.\n\n## Steps\n\n- Navigate to an event page\n- Click **Buy Ticket**\n- Confirm transaction in your wallet",
-  }
-];
+const DEFAULT_CATEGORY_SLUG = 'stellar-web3';
 
-// Helper to extract title from markdown
+// Helper to extract title from markdown heading when frontmatter omits `title`
 const extractTitle = (content: string): string => {
   const match = content.match(/^#\s+(.+)$/m);
-  return match ? match[1].trim() : "Untitled Document";
+  return match ? match[1].trim() : 'Untitled Document';
 };
 
-// Function to fetch articles combining mock and dynamically loaded MDX files
-const fetchAllArticles = (): Article[] => {
-  const articles: Article[] = [...mockArticles];
-  
+function parseFrontmatter(raw: string): {
+  meta: Record<string, string>;
+  body: string;
+} {
+  const normalized = raw.replace(/\r\n/g, '\n');
+  if (!normalized.startsWith('---\n')) {
+    return { meta: {}, body: normalized };
+  }
+
+  const endIdx = normalized.indexOf('\n---\n', 4);
+  if (endIdx === -1) {
+    return { meta: {}, body: normalized };
+  }
+
+  const headerBlock = normalized.slice(4, endIdx);
+  const body = normalized.slice(endIdx + 5).replace(/^\n+/, '');
+  const meta: Record<string, string> = {};
+
+  for (const line of headerBlock.split('\n')) {
+    const colonIdx = line.indexOf(':');
+    if (colonIdx <= 0) continue;
+    const key = line.slice(0, colonIdx).trim();
+    const rawVal = line.slice(colonIdx + 1).trim();
+    const unquoted = rawVal.replace(/^(['"])(.*)\1$/, '$2');
+    if (key) {
+      meta[key] = unquoted;
+    }
+  }
+
+  return { meta, body };
+}
+
+function resolveHelpContentDir(): string {
+  const direct = path.join(process.cwd(), 'content', 'help');
+  if (fs.existsSync(direct)) return direct;
+  return path.join(process.cwd(), 'apps', 'web', 'content', 'help');
+}
+
+// Load all help articles dynamically from MDX/MD files in content/help
+export const fetchAllArticles = (): Article[] => {
+  const articles: Article[] = [];
+
   try {
-    const contentDir = path.join(process.cwd(), 'content', 'help');
-    
-    // We only have stellar-web3 MDX files right now
-    if (fs.existsSync(contentDir)) {
-      const files = fs.readdirSync(contentDir);
-      
-      files.forEach((filename) => {
-        if (filename.endsWith('.md') || filename.endsWith('.mdx')) {
-          const filePath = path.join(contentDir, filename);
-          const content = fs.readFileSync(filePath, 'utf8');
-          const slug = filename.replace(/\.mdx?$/, '');
-          const title = extractTitle(content);
-          
-          articles.push({
-            slug,
-            title,
-            categorySlug: 'stellar-web3',
-            content
-          });
-        }
+    const contentDir = resolveHelpContentDir();
+    if (!fs.existsSync(contentDir)) {
+      return articles;
+    }
+
+    const files = fs.readdirSync(contentDir).sort();
+    for (const filename of files) {
+      if (!filename.endsWith('.md') && !filename.endsWith('.mdx')) continue;
+      const filePath = path.join(contentDir, filename);
+      const raw = fs.readFileSync(filePath, 'utf8');
+      const { meta, body } = parseFrontmatter(raw);
+      const slug = filename.replace(/\.mdx?$/, '');
+      const title = meta.title?.trim() || extractTitle(body);
+      const categorySlug = meta.categorySlug?.trim() || DEFAULT_CATEGORY_SLUG;
+      const summary = meta.summary?.trim() || undefined;
+
+      articles.push({
+        slug,
+        title,
+        categorySlug,
+        content: body,
+        ...(summary ? { summary } : {}),
       });
     }
   } catch (error) {
-    console.error("Error reading help content directory:", error);
+    console.error('Error reading help content directory:', error);
   }
 
   return articles;
 };
 
 export const getArticlesByCategory = (categorySlug: string): Article[] => {
-  const allArticles = fetchAllArticles();
-  return allArticles.filter((a) => a.categorySlug === categorySlug);
+  return fetchAllArticles().filter((a) => a.categorySlug === categorySlug);
 };
 
 export const getArticle = (categorySlug: string, slug: string): Article | undefined => {
-  const allArticles = fetchAllArticles();
-  return allArticles.find((a) => a.categorySlug === categorySlug && a.slug === slug);
+  return fetchAllArticles().find((a) => a.categorySlug === categorySlug && a.slug === slug);
 };
