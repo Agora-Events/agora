@@ -216,6 +216,17 @@ export default function CheckoutScreen() {
     });
   };
 
+  const handleRetry = () => {
+    // If the error is in the recording step, retry just the recording (safe, no double-charge)
+    // Otherwise, retry the full checkout flow
+    const recordingStep = checkout.steps.find((s) => s.id === 'record-purchase');
+    if (checkout.phase === 'error' && recordingStep?.status === 'error') {
+      checkout.retryRecording();
+    } else {
+      handleConfirm();
+    }
+  };
+
   // Navigate to the receipt screen once the hook reports success.
   React.useEffect(() => {
     if (checkout.phase === 'success' && checkout.receipt) {
@@ -361,7 +372,7 @@ export default function CheckoutScreen() {
         steps={checkout.steps}
         phase={checkout.phase}
         errorMessage={checkout.errorMessage}
-        onRetry={handleConfirm}
+        onRetry={handleRetry}
         onDismiss={checkout.reset}
       />
     </ScrollView>
