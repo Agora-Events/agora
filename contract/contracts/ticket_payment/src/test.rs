@@ -11869,131 +11869,203 @@ fn test_governance_slippage_change_emits_event() {
     assert_eq!(client.get_slippage(), 150);
 }
 
-// ── Paginated buyer payments (#1965) ─────────────────────────────────────────
+// ─── Resale listing consistency (#1959, #1960, #1961) ───────────────────────
 
-fn seed_buyer_payments(
+/// Buys and confirms a ticket for `buyer` on `event_1`, then lists it for resale.
+fn buy_and_list_ticket(
     env: &Env,
     client: &TicketPaymentContractClient<'static>,
+    usdc_id: &Address,
     buyer: &Address,
-    n: u32,
+    payment_id: &String,
+    ask_price: i128,
 ) {
-    env.as_contract(&client.address, || {
-        for i in 0..n {
-            let mut buf = [0u8; 16];
-            let id = {
-                let s = b"pay_";
-                buf[..4].copy_from_slice(s);
-                let mut len = 4;
-                let mut digits = [0u8; 10];
-                let mut d = 0;
-                let mut v = i;
-                loop {
-                    digits[d] = b'0' + (v % 10) as u8;
-                    d += 1;
-                    v /= 10;
-                    if v == 0 {
-                        break;
-                    }
-                }
-                while d > 0 {
-                    d -= 1;
-                    buf[len] = digits[d];
-                    len += 1;
-                }
-                String::from_bytes(env, &buf[..len])
-            };
-            add_payment_to_buyer_index(env, buyer.clone(), id);
+    let amount = 1000_0000000i128;
+    token::StellarAssetClient::new(env, usdc_id).mint(buyer, &amount);
+    token::Client::new(env, usdc_id).approve(buyer, &client.address, &amount, &99999);
+    let (_secret, hash) = test_secret(env);
+    client.process_payment(
+        payment_id,
+        &String::from_str(env, "event_1"),
+        &String::from_str(env, "tier_1"),
+        buyer,
+        &None::<Address>,
+        usdc_id,
+        &amount,
+        &1u32,
+        &crate::types::PurchaseOptions {
+            code_preimage: None,
+            referrer: None,
+            discount_code: None,
+            affiliate_address: None,
+        },
+        &hash,
+    );
+    client.confirm_payment(payment_id, &String::from_str(env, "tx_resale"));
+    client.list_for_resale(payment_id, &ask_price);
+}
+
+fn resale_cancelled_events(
+    env: &Env,
+    contract: &Address,
+) -> soroban_sdk::Vec<crate::events::ResaleCancelledEvent> {
+    let mut out = soroban_sdk::Vec::new(env);
+    for (addr, topics, data) in env.events().all().iter() {
+        if &addr != contract || topics.is_empty() {
+            continue;
         }
-    });
-}
-
-fn expected_slice(all: &soroban_sdk::Vec<String>, start: u32, limit: u32) -> soroban_sdk::Vec<String> {
-    let len = all.len();
-    if start >= len {
-        return soroban_sdk::Vec::new(all.env());
+        let topic: Result<crate::events::AgoraEvent, _> = topics.get(0).unwrap().try_into_val(env);
+        if topic == Ok(crate::events::AgoraEvent::ResaleCancelled) {
+            out.push_back(data.try_into_val(env).unwrap());
+        }
     }
-    let end = core::cmp::min(len, start + limit);
-    all.slice(start..end)
+    out
 }
 
 #[test]
-fn test_buyer_payments_page_empty_buyer() {
+fn test_refund_cancels_active_resale_listing() {
     let env = Env::default();
     env.mock_all_auths();
-    let (client, _admin, _usdc_id, _, _) = setup_test(&env);
-    let buyer = Address::generate(&env);
+    let (client, _admin, usdc_id, _, _) = setup_test(&env);
+    let seller = Address::generate(&env);
+    let payment_id = String::from_str(&env, "resale_refund_1");
+    buy_and_list_ticket(&env, &client, &usdc_id, &seller, &payment_id, 500_0000000);
 
-    assert_eq!(client.get_buyer_payment_count(&buyer), 0);
-    assert_eq!(client.get_buyer_payments_page(&buyer, &0, &10).len(), 0);
+    client.set_event_dispute(&String::from_str(&env, "event_1"), &true);
+    client.admin_refund(&payment_id);
+
+    let events = resale_cancelled_events(&env, &client.address);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events.get(0).unwrap().seller, seller);
+
+    let listing = env
+        .as_contract(&client.address, || {
+            crate::resale::get_resale_listing(&env, payment_id.clone())
+        })
+        .unwrap();
+    assert_eq!(listing.status, crate::resale::ResaleStatus::Cancelled);
 }
 
 #[test]
-fn test_buyer_payments_page_inside_shard_and_across_boundary() {
+fn test_refund_of_unlisted_ticket_emits_no_resale_event() {
     let env = Env::default();
     env.mock_all_auths();
-    env.cost_estimate().budget().reset_unlimited();
-    let (client, _admin, _usdc_id, _, _) = setup_test(&env);
-    let buyer = Address::generate(&env);
-    seed_buyer_payments(&env, &client, &buyer, 130);
+    let (client, _admin, usdc_id, _, _) = setup_test(&env);
+    let seller = Address::generate(&env);
+    let payment_id = String::from_str(&env, "resale_refund_2");
+    buy_and_list_ticket(&env, &client, &usdc_id, &seller, &payment_id, 500_0000000);
+    client.cancel_resale_listing(&payment_id);
 
-    let all = client.get_buyer_payments(&buyer);
-    assert_eq!(client.get_buyer_payment_count(&buyer), 130);
-    assert_eq!(all.len(), 130);
+    client.set_event_dispute(&String::from_str(&env, "event_1"), &true);
+    client.admin_refund(&payment_id);
 
-    // Page fully inside the first shard (SHARD_SIZE = 100).
-    let page = client.get_buyer_payments_page(&buyer, &10, &20);
-    assert_eq!(page, expected_slice(&all, 10, 20));
-
-    // Page crossing the shard 0 / shard 1 boundary.
-    let page = client.get_buyer_payments_page(&buyer, &90, &20);
-    assert_eq!(page.len(), 20);
-    assert_eq!(page, expected_slice(&all, 90, 20));
-
-    // Last partial page.
-    let page = client.get_buyer_payments_page(&buyer, &120, &50);
-    assert_eq!(page, expected_slice(&all, 120, 50));
-    assert_eq!(page.len(), 10);
+    assert_eq!(resale_cancelled_events(&env, &client.address).len(), 0);
+    let payment = client.get_payment_status(&payment_id).unwrap();
+    assert_eq!(payment.status, PaymentStatus::Refunded);
 }
 
 #[test]
-fn test_buyer_payments_page_start_past_end_and_limit_clamp() {
+fn test_purchase_resale_after_refund_fails_without_moving_tokens() {
     let env = Env::default();
     env.mock_all_auths();
-    env.cost_estimate().budget().reset_unlimited();
-    let (client, _admin, _usdc_id, _, _) = setup_test(&env);
+    let (client, _admin, usdc_id, _, _) = setup_test(&env);
+    let seller = Address::generate(&env);
     let buyer = Address::generate(&env);
-    seed_buyer_payments(&env, &client, &buyer, 120);
+    let payment_id = String::from_str(&env, "resale_refund_3");
+    let ask_price = 500_0000000i128;
+    buy_and_list_ticket(&env, &client, &usdc_id, &seller, &payment_id, ask_price);
 
-    assert_eq!(client.get_buyer_payments_page(&buyer, &120, &10).len(), 0);
-    assert_eq!(client.get_buyer_payments_page(&buyer, &500, &10).len(), 0);
-    assert_eq!(client.get_buyer_payments_page(&buyer, &5, &0).len(), 0);
-
-    // limit is clamped to MAX_BATCH_SIZE (50).
-    let all = client.get_buyer_payments(&buyer);
-    let page = client.get_buyer_payments_page(&buyer, &0, &1000);
-    assert_eq!(page.len(), 50);
-    assert_eq!(page, expected_slice(&all, 0, 50));
-}
-
-#[test]
-fn test_buyer_payments_page_matches_slice_after_removal() {
-    let env = Env::default();
-    env.mock_all_auths();
-    env.cost_estimate().budget().reset_unlimited();
-    let (client, _admin, _usdc_id, _, _) = setup_test(&env);
-    let buyer = Address::generate(&env);
-    seed_buyer_payments(&env, &client, &buyer, 110);
-
-    // Removing from shard 0 leaves it with 99 entries.
+    // Simulate a refund that left the listing behind (pre-#1961 state).
     env.as_contract(&client.address, || {
-        remove_payment_from_buyer_index(&env, buyer.clone(), String::from_str(&env, "pay_5"));
+        let mut p = get_payment(&env, payment_id.clone()).unwrap();
+        p.status = PaymentStatus::Refunded;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Payment(payment_id.clone()), &p);
     });
 
-    let all = client.get_buyer_payments(&buyer);
-    for (start, limit) in [(0u32, 50u32), (95, 10), (98, 3), (100, 50)] {
-        assert_eq!(
-            client.get_buyer_payments_page(&buyer, &start, &limit),
-            expected_slice(&all, start, limit)
-        );
-    }
+    token::StellarAssetClient::new(&env, &usdc_id).mint(&buyer, &ask_price);
+    token::Client::new(&env, &usdc_id).approve(&buyer, &client.address, &ask_price, &99999);
+    let seller_before = token::Client::new(&env, &usdc_id).balance(&seller);
+
+    let result = client.try_purchase_resale_ticket(&payment_id, &buyer, &ask_price);
+    assert_eq!(
+        result,
+        Err(Ok(TicketPaymentError::ResaleListingNotActive.into()))
+    );
+    assert_eq!(token::Client::new(&env, &usdc_id).balance(&buyer), ask_price);
+    assert_eq!(token::Client::new(&env, &usdc_id).balance(&seller), seller_before);
+}
+
+#[test]
+fn test_purchase_resale_after_transfer_fails_and_keeps_owner() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _admin, usdc_id, _, _) = setup_test(&env);
+    let seller = Address::generate(&env);
+    let third_party = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let payment_id = String::from_str(&env, "resale_transfer_1");
+    let ask_price = 500_0000000i128;
+    buy_and_list_ticket(&env, &client, &usdc_id, &seller, &payment_id, ask_price);
+
+    // Simulate a transfer that bypassed the listing (pre-#1960 state).
+    env.as_contract(&client.address, || {
+        let mut p = get_payment(&env, payment_id.clone()).unwrap();
+        p.buyer_address = third_party.clone();
+        env.storage()
+            .persistent()
+            .set(&DataKey::Payment(payment_id.clone()), &p);
+    });
+
+    token::StellarAssetClient::new(&env, &usdc_id).mint(&buyer, &ask_price);
+    token::Client::new(&env, &usdc_id).approve(&buyer, &client.address, &ask_price, &99999);
+
+    let result = client.try_purchase_resale_ticket(&payment_id, &buyer, &ask_price);
+    assert_eq!(
+        result,
+        Err(Ok(TicketPaymentError::ResaleListingNotActive.into()))
+    );
+    assert_eq!(
+        client.get_payment_status(&payment_id).unwrap().buyer_address,
+        third_party
+    );
+    assert_eq!(token::Client::new(&env, &usdc_id).balance(&buyer), ask_price);
+}
+
+#[test]
+fn test_transfer_with_active_listing_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _admin, usdc_id, _, _) = setup_test(&env);
+    let seller = Address::generate(&env);
+    let to = Address::generate(&env);
+    let payment_id = String::from_str(&env, "resale_transfer_2");
+    buy_and_list_ticket(&env, &client, &usdc_id, &seller, &payment_id, 500_0000000);
+
+    let result = client.try_transfer_ticket(&payment_id, &to, &None);
+    assert_eq!(
+        result,
+        Err(Ok(TicketPaymentError::TicketAlreadyListed.into()))
+    );
+    assert_eq!(client.get_payment_status(&payment_id).unwrap().buyer_address, seller);
+}
+
+#[test]
+fn test_transfer_after_cancelling_listing_succeeds() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _admin, usdc_id, _, _) = setup_test(&env);
+    let seller = Address::generate(&env);
+    let to = Address::generate(&env);
+    let payment_id = String::from_str(&env, "resale_transfer_3");
+    buy_and_list_ticket(&env, &client, &usdc_id, &seller, &payment_id, 500_0000000);
+
+    client.cancel_resale_listing(&payment_id);
+    // Cover the transfer fee pulled from the current holder.
+    let fee_budget = 1000_0000000i128;
+    token::StellarAssetClient::new(&env, &usdc_id).mint(&seller, &fee_budget);
+    token::Client::new(&env, &usdc_id).approve(&seller, &client.address, &fee_budget, &99999);
+    client.transfer_ticket(&payment_id, &to, &None);
+    assert_eq!(client.get_payment_status(&payment_id).unwrap().buyer_address, to);
 }

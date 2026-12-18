@@ -1411,6 +1411,10 @@ impl TicketPaymentContract {
         let key = DataKey::Payment(payment_id.clone());
         env.storage().persistent().set(&key, &payment);
 
+        // A refunded ticket no longer exists: cancel any active resale
+        // listing so indexers and the marketplace stop showing it (#1961).
+        crate::resale::cancel_active_listing(&env, payment_id.clone());
+
         // Update status index
         if old_status != PaymentStatus::Refunded {
             crate::storage::update_payment_status_index(
@@ -2265,6 +2269,11 @@ impl TicketPaymentContract {
 
     /// Transfers a ticket from the current holder to a new owner.
     /// If `sale_price` is provided, it is validated against the event's resale cap.
+    ///
+    /// A ticket with an `Active` resale listing cannot be transferred: the call
+    /// returns `TicketAlreadyListed` and the holder must cancel the listing with
+    /// `cancel_resale_listing` first (#1960). This keeps a listing from staying
+    /// active after its seller no longer owns the ticket.
     pub fn transfer_ticket(
         env: Env,
         payment_id: String,
@@ -2287,6 +2296,12 @@ impl TicketPaymentContract {
 
         if payment.is_soulbound {
             return Err(TicketPaymentError::NonTransferable);
+        }
+
+        if let Some(listing) = crate::resale::get_resale_listing(&env, payment_id.clone()) {
+            if listing.status == crate::resale::ResaleStatus::Active {
+                return Err(TicketPaymentError::TicketAlreadyListed);
+            }
         }
 
         let from = payment.buyer_address.clone();
@@ -2539,6 +2554,15 @@ impl TicketPaymentContract {
 
         if buyer == listing.seller {
             return Err(TicketPaymentError::InvalidAddress);
+        }
+
+        // The seller must still hold a confirmed ticket (#1959): a refunded or
+        // transferred ticket leaves a stale listing behind. Cancel it and stop
+        // before any tokens move.
+        let ticket = get_payment(&env, payment_id.clone()).ok_or(TicketPaymentError::PaymentNotFound)?;
+        if ticket.status != PaymentStatus::Confirmed || ticket.buyer_address != listing.seller {
+            crate::resale::cancel_active_listing(&env, payment_id.clone());
+            return Err(TicketPaymentError::ResaleListingNotActive);
         }
 
         let ask_price = listing.ask_price;

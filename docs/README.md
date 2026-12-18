@@ -10,6 +10,7 @@
 ## Reference
 
 - [API_REFERENCE.md](API_REFERENCE.md) — REST API endpoints
+- [webhooks.md](webhooks.md) — receiving and verifying organizer webhooks
 - [DATABASE_SCHEMA.md](DATABASE_SCHEMA.md) — data model reference
 - [COMPONENTS.md](COMPONENTS.md) — frontend component reference
 - [offline-vault-revocation.md](offline-vault-revocation.md) — offline vault revocation design
