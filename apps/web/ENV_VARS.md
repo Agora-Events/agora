@@ -23,5 +23,6 @@ This document provides a reference for all environment variables used in the fro
 | `NEXT_PUBLIC_POSTHOG_KEY` | Public key for PostHog analytics. | Optional | `phc_abc123` | PostHog dashboard |
 | `NEXT_PUBLIC_POSTHOG_HOST` | Host URL for PostHog analytics. | Optional | `https://app.posthog.com` | PostHog dashboard |
 | `NEXT_PUBLIC_SITE_URL` | The public URL of the frontend site. | Optional | `http://localhost:3000` | Deployment environment or local setup |
+| `NEXT_PUBLIC_ENABLE_CARD_ONRAMP` | Enables the experimental card onramp option in checkout. Keep unset/false in production until a real provider is integrated. | Optional (default off) | `false` | Set manually per environment |
 
 > Note: Variables marked as Optional often have default fallback values in the codebase for local development environments, but should be explicitly configured in production.

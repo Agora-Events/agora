@@ -8,7 +8,7 @@ import { X, Minus, Plus, Ticket, ArrowRight, Gift, Check, Tag } from "@/componen
 import Image from "next/image";
 import { Button } from "@/components/ui/button";
 import { InfoTooltip } from "@/components/ui/InfoTooltip";
-import CardOnramp from "@/components/payments/CardOnramp";
+import CardOnramp, { isCardOnrampEnabled } from "@/components/payments/CardOnramp";
 import { useFocusTrap } from "@/hooks/useFocusTrap";
 import { CheckoutAttribution, getCheckoutAttribution } from "@/utils/attribution";
 import { checkUsdcTrustline, addUsdcTrustlineViaFreighter } from "@/lib/stellar/trustline";
@@ -85,6 +85,7 @@ export function TicketModal({ isOpen, onClose, event, initialQuantity }: TicketM
   const [waitlistPosition, setWaitlistPosition] = useState<number | null>(null);
   const [recipientWallet, setRecipientWallet] = useState<string>("");
   const [isGiftMode, setIsGiftMode] = useState(false);
+  const cardOnrampEnabled = isCardOnrampEnabled();
   const [activeTab, setActiveTab] = useState<"wallet" | "card">("wallet");
 
   // ── Promo code state ─────────────────────────────────────────────────────
@@ -523,7 +524,7 @@ export function TicketModal({ isOpen, onClose, event, initialQuantity }: TicketM
                   </div>
 
                   {/* Tabs: Pay with Wallet / Pay with Card */}
-                  {!isFree && (
+                  {!isFree && cardOnrampEnabled && (
                     <div className="flex items-center gap-2 bg-white/40 rounded-xl p-2">
                       <button
                         type="button"
@@ -768,7 +769,7 @@ export function TicketModal({ isOpen, onClose, event, initialQuantity }: TicketM
                   </Button>
 
                   {/* Card onramp flow */}
-                  {activeTab === "card" && (
+                  {cardOnrampEnabled && activeTab === "card" && (
                     <div className="bg-white/50 rounded-2xl p-6 border border-black/5 flex flex-col gap-6">
                       <CardOnramp
                         amountUsd={finalPrice}
