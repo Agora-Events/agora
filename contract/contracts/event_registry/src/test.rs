@@ -4751,3 +4751,95 @@ fn test_get_organizer_events_filters_private_for_third_party() {
     assert!(third_party_events.contains(&public_event_id));
     assert!(!third_party_events.contains(&private_event_id));
 }
+
+// ── Issue #1967: get_organizer_events must authenticate the organizer ──────
+
+fn organizer_events_fixture(
+    env: &Env,
+) -> (EventRegistryClient<'_>, Address, String, String) {
+    env.mock_all_auths();
+    let organizer = Address::generate(env);
+    let contract_id = env.register(EventRegistry, ());
+    let client = EventRegistryClient::new(env, &contract_id);
+    client.initialize(
+        &Address::generate(env),
+        &Address::generate(env),
+        &500,
+        &Address::generate(env),
+    );
+
+    let make = |id: &str, is_private: bool| EventInfo {
+        event_id: String::from_str(env, id),
+        name: String::from_str(env, id),
+        organizer_address: organizer.clone(),
+        payment_address: organizer.clone(),
+        platform_fee_percent: 500,
+        is_active: true,
+        status: EventStatus::Active,
+        created_at: env.ledger().timestamp(),
+        metadata_cid: String::from_str(env, "ipfs://x"),
+        max_supply: 100,
+        current_supply: 0,
+        milestone_plan: None,
+        tiers: Map::new(env),
+        refund_deadline: 0,
+        restocking_fee: None,
+        resale_cap_bps: None,
+        is_postponed: false,
+        grace_period_end: 0,
+        min_sales_target: 0,
+        target_deadline: 0,
+        goal_met: false,
+        custom_fee_bps: None,
+        banner_cid: None,
+        tags: None,
+        category_ids: soroban_sdk::vec![env],
+        start_time: 0,
+        is_private,
+        end_time: 0,
+        transfer_lock_duration: 0,
+        accepted_tokens: soroban_sdk::vec![env],
+        use_global_whitelist: true,
+        feedback_cid: None,
+        cancellation_reason: None,
+        referral_rate_bps: 0,
+    };
+    let public_id = String::from_str(env, "pub_1967");
+    let private_id = String::from_str(env, "priv_1967");
+    client.store_event(&make("pub_1967", false));
+    client.store_event(&make("priv_1967", true));
+    (client, organizer, public_id, private_id)
+}
+
+#[test]
+fn test_get_organizer_events_owner_without_auth_fails() {
+    let env = Env::default();
+    let (client, organizer, _, _) = organizer_events_fixture(&env);
+    env.set_auths(&[]);
+    assert!(client.try_get_organizer_events(&organizer, &organizer).is_err());
+}
+
+#[test]
+fn test_get_organizer_events_owner_with_auth_includes_private() {
+    let env = Env::default();
+    let (client, organizer, public_id, private_id) = organizer_events_fixture(&env);
+    let events = client.get_organizer_events(&organizer, &organizer);
+    assert_eq!(events.len(), 2);
+    assert!(events.contains(&public_id));
+    assert!(events.contains(&private_id));
+    let auths = env.auths();
+    assert_eq!(auths.len(), 1);
+    assert_eq!(auths[0].0, organizer);
+}
+
+#[test]
+fn test_get_organizer_events_other_caller_gets_public_only_without_auth() {
+    let env = Env::default();
+    let (client, organizer, public_id, private_id) = organizer_events_fixture(&env);
+    env.set_auths(&[]);
+    let other = Address::generate(&env);
+    let events = client.get_organizer_events(&organizer, &other);
+    assert_eq!(events.len(), 1);
+    assert!(events.contains(&public_id));
+    assert!(!events.contains(&private_id));
+}

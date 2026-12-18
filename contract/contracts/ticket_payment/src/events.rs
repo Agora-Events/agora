@@ -41,6 +41,7 @@ pub enum AgoraEvent {
     MaxTicketsPerWalletUpdated,
     OracleUpdated,
     SlippageUpdated,
+    ResaleRoyaltyUpdated,
 }
 
 #[contracttype]
@@ -387,5 +388,15 @@ pub struct OracleUpdatedEvent {
 pub struct SlippageUpdatedEvent {
     pub old_bps: u32,
     pub new_bps: u32,
+    pub timestamp: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResaleRoyaltyUpdatedEvent {
+    pub event_id: String,
+    pub old_bps: u32,
+    pub new_bps: u32,
+    pub updated_by: Address,
     pub timestamp: u64,
 }

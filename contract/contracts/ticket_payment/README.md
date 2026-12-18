@@ -72,7 +72,7 @@ has at most one listing at a time.
 - `purchase_resale_ticket(payment_id, buyer)` - Buy from resale market
 - `get_resale_listing(payment_id)` - Read a listing (including sold/cancelled)
 - `get_max_resale_price(payment_id)` - Highest legal listing price
-- `set_resale_royalty_bps(event_id, royalty_bps)` - Organizer royalty rate
+- `set_resale_royalty_bps(caller, event_id, royalty_bps)` - Organizer royalty rate (event organizer or admin; max 5000 bps; emits `ResaleRoyaltyUpdated`)
 - `get_resale_royalty_bps(event_id)` - Read the royalty rate
 
 The buyer must `approve` the contract for the listing price before calling
