@@ -8,6 +8,17 @@ import { useAuth } from "@/hooks/useAuth";
 import Image from "next/image";
 import Link from "next/link";
 import { toast } from "sonner";
+import {
+  Contract,
+  TransactionBuilder,
+  nativeToScVal,
+  scValToNative,
+  rpc,
+} from "@stellar/stellar-sdk";
+import { getStellarConfig } from "@/lib/stellar/config";
+import { getSorobanRpcServer } from "@/lib/stellar/client";
+import { parseAndLogError } from "@/lib/stellar/error-parser";
+import { StellarExplorerLink } from "@/components/stellar/stellar-explorer-link";
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -81,6 +92,79 @@ function buildUnstakeXdr(walletAddress: string): string {
     }),
   );
   return `AAAAAQAAAA${encoded.slice(0, 40)}...`;
+}
+
+function toNumber(value: unknown): number {
+  if (typeof value === "number") return value;
+  if (typeof value === "bigint") return Number(value);
+  if (typeof value === "string") return Number(value);
+  return 0;
+}
+
+async function fetchOrganizerStake(walletAddress: string): Promise<StakeState> {
+  const config = getStellarConfig();
+  const server = getSorobanRpcServer();
+  const contract = new Contract(config.eventContractId);
+
+  let sourceAccount;
+  try {
+    sourceAccount = await server.getAccount(walletAddress);
+  } catch {
+    sourceAccount = {
+      accountId: () => walletAddress,
+      sequenceNumber: () => "0",
+      incrementSequenceNumber: () => {},
+    };
+  }
+
+  const tx = new TransactionBuilder(sourceAccount as any, {
+    fee: "100",
+    networkPassphrase: config.networkPassphrase,
+  })
+    .addOperation(
+      contract.call(
+        "get_organizer_stake",
+        nativeToScVal(walletAddress, { type: "address" }),
+      ),
+    )
+    .setTimeout(30)
+    .build();
+
+  const sim = await server.simulateTransaction(tx);
+  if (rpc.Api.isSimulationError(sim)) {
+    throw new Error(sim.error || "Failed to simulate stake lookup.");
+  }
+  const retval = (sim as any).result?.retval;
+  if (!retval) {
+    return {
+      stakedAmount: 0,
+      isVerified: false,
+      unstakeLockupEndsAt: null,
+      isPendingWithdrawal: false,
+    };
+  }
+
+  const native = scValToNative(retval);
+  if (!native) {
+    return {
+      stakedAmount: 0,
+      isVerified: false,
+      unstakeLockupEndsAt: null,
+      isPendingWithdrawal: false,
+    };
+  }
+
+  // native may be a map/object with fields like amount, is_verified, staked_at
+  const amountRaw = native.amount ?? native.staked_amount ?? 0;
+  const amount = toNumber(amountRaw) / 10_000_000;
+  const isVerified = Boolean(native.is_verified ?? false);
+
+  return {
+    stakedAmount: amount,
+    isVerified,
+    unstakeLockupEndsAt: null,
+    isPendingWithdrawal: false,
+  };
 }
 
 // ─── Sub-components ───────────────────────────────────────────────────────────
@@ -306,7 +390,7 @@ function StakeInput({
 export default function OrganizerVerifyPage() {
   const { user, walletAddress, isLoading: authLoading } = useAuth();
 
-  // Simulated on-chain state — in production, fetch from a Soroban RPC call.
+  // On-chain state — fetched from Soroban RPC.
   const [stakeState, setStakeState] = useState<StakeState>({
     stakedAmount: 0,
     isVerified: false,
@@ -317,32 +401,54 @@ export default function OrganizerVerifyPage() {
   const [stakeInput, setStakeInput] = useState("");
   const [stakeInputError, setStakeInputError] = useState("");
   const [isFetchingState, setIsFetchingState] = useState(true);
+  const [fetchError, setFetchError] = useState<string | null>(null);
   const [xdrModal, setXdrModal] = useState<{
     xdr: string;
     title: string;
   } | null>(null);
   const [isStaking, setIsStaking] = useState(false);
   const [isWithdrawing, setIsWithdrawing] = useState(false);
+  const [lastTxHash, setLastTxHash] = useState<string | null>(null);
 
   const countdown = useCountdown(stakeState.unstakeLockupEndsAt);
   const lockupExpired =
     stakeState.isPendingWithdrawal && countdown === 0;
 
-  // Simulate loading on-chain state
-  useEffect(() => {
-    if (authLoading) return;
-    const timer = setTimeout(() => {
-      // Mock: organizer has already staked 150 XLM and is verified
+  const loadStakeState = useCallback(async () => {
+    if (!walletAddress) {
+      setIsFetchingState(false);
       setStakeState({
-        stakedAmount: 150,
-        isVerified: true,
+        stakedAmount: 0,
+        isVerified: false,
         unstakeLockupEndsAt: null,
         isPendingWithdrawal: false,
       });
+      return;
+    }
+
+    setIsFetchingState(true);
+    setFetchError(null);
+    try {
+      const next = await fetchOrganizerStake(walletAddress);
+      setStakeState(next);
+    } catch (err) {
+      const parsed = parseAndLogError(err, "fetch organizer stake");
+      setFetchError(parsed.userMessage);
+      setStakeState({
+        stakedAmount: 0,
+        isVerified: false,
+        unstakeLockupEndsAt: null,
+        isPendingWithdrawal: false,
+      });
+    } finally {
       setIsFetchingState(false);
-    }, 800);
-    return () => clearTimeout(timer);
-  }, [authLoading]);
+    }
+  }, [walletAddress]);
+
+  useEffect(() => {
+    if (authLoading) return;
+    void loadStakeState();
+  }, [authLoading, loadStakeState]);
 
   const handleStake = useCallback(async () => {
     const amount = parseFloat(stakeInput);
@@ -477,8 +583,32 @@ export default function OrganizerVerifyPage() {
 
         {authLoading || isFetchingState ? (
           <LoadingSkeleton />
+        ) : fetchError ? (
+          <div className="rounded-2xl border-2 border-black bg-white p-6 shadow-[-4px_4px_0_rgba(0,0,0,1)] flex flex-col gap-4">
+            <p className="font-semibold text-error" role="alert">
+              Failed to load stake status: {fetchError}
+            </p>
+            <div>
+              <Button
+                onClick={() => void loadStakeState()}
+                backgroundColor="bg-accent"
+                textColor="text-black"
+                shadowColor="rgba(0,0,0,1)"
+                className="font-bold"
+              >
+                Retry
+              </Button>
+            </div>
+          </div>
         ) : (
           <>
+            {lastTxHash && (
+              <div className="rounded-2xl border-2 border-black bg-white p-4 shadow-[-4px_4px_0_rgba(0,0,0,1)] flex items-center justify-between gap-4">
+                <span className="text-sm font-semibold text-black/70">Last transaction</span>
+                <StellarExplorerLink txHash={lastTxHash} variant="inline" />
+              </div>
+            )}
+
             {/* ── Stats row ── */}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-6">
               <StatCard
