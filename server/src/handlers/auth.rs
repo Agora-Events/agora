@@ -31,6 +31,17 @@ use stellar_strkey::Strkey;
 // JWT helpers
 // ---------------------------------------------------------------------------
 
+/// Maximum session lifetime in seconds (30 days). Refreshes that would push
+/// the session beyond this window relative to the original `auth_time` are
+/// rejected with 401. Configurable via `MAX_SESSION_LIFETIME_DAYS`.
+pub fn max_session_lifetime_secs() -> i64 {
+    let days = std::env::var("MAX_SESSION_LIFETIME_DAYS")
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(30);
+    days * 86_400
+}
+
 /// JWT claims payload.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Claims {
@@ -40,6 +51,11 @@ pub struct Claims {
     pub iat: i64,
     /// Expiry timestamp (Unix seconds).
     pub exp: i64,
+    /// Original authentication time (Unix seconds). Set once during
+    /// `verify_signature` and copied unchanged on every refresh. Used to
+    /// enforce a maximum session lifetime (Issue #1955).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_time: Option<i64>,
 }
 
 pub fn jwt_secret() -> String {
@@ -48,12 +64,18 @@ pub fn jwt_secret() -> String {
 }
 
 /// Encode a JWT for the given Stellar address with a 24-hour expiry.
-pub fn issue_jwt(address: &str) -> Result<String, AppError> {
+///
+/// `auth_time` is the Unix timestamp of the original authentication event.
+/// When `None`, the current time is used (first issuance via `verify_signature`).
+/// Pass the original `auth_time` unchanged on refresh so session-lifetime
+/// enforcement always measures from the first login.
+pub fn issue_jwt_at(address: &str, auth_time: Option<i64>) -> Result<String, AppError> {
     let now = Utc::now();
     let claims = Claims {
         sub: address.to_string(),
         iat: now.timestamp(),
         exp: (now + Duration::hours(24)).timestamp(),
+        auth_time: Some(auth_time.unwrap_or_else(|| now.timestamp())),
     };
     encode(
         &Header::default(),
@@ -61,6 +83,12 @@ pub fn issue_jwt(address: &str) -> Result<String, AppError> {
         &EncodingKey::from_secret(jwt_secret().as_bytes()),
     )
     .map_err(|e| AppError::InternalServerError(format!("Failed to issue JWT: {e}")))
+}
+
+/// Encode a JWT for the given Stellar address with a 24-hour expiry.
+/// Convenience wrapper that sets `auth_time` to now (first issuance).
+pub fn issue_jwt(address: &str) -> Result<String, AppError> {
+    issue_jwt_at(address, None)
 }
 
 /// Decode and validate a JWT, returning the claims on success.
@@ -367,15 +395,61 @@ pub async fn verify_signature(
 ///
 /// Renews an active JWT session (Issue #1607). Validates the existing unexpired
 /// token and returns a fresh JWT with a reset 24-hour expiry window.
+///
+/// Enforces a configurable maximum session lifetime (default 30 days) measured
+/// from the original `auth_time` claim (Issue #1955). Once the cap is exceeded
+/// the caller must re-authenticate via `/auth/verify`. Legacy tokens without
+/// `auth_time` are granted one migration refresh that stamps `auth_time` to
+/// now; subsequent refreshes then enforce the cap normally.
 pub async fn refresh_token(
     headers: axum::http::HeaderMap,
 ) -> Response {
-    let address = match extract_auth(&headers) {
-        Ok(addr) => addr,
+    // Decode the current token to inspect its claims directly (we need
+    // `auth_time`, not just the wallet address).
+    let bearer = match headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+    {
+        Some(t) => t.to_string(),
+        None => {
+            return AppError::AuthError("Missing Authorization header".to_string()).into_response();
+        }
+    };
+
+    let claims = match verify_jwt(&bearer) {
+        Ok(c) => c,
         Err(e) => return e.into_response(),
     };
 
-    let new_token = match issue_jwt(&address) {
+    let now = Utc::now().timestamp();
+
+    // Determine the original authentication time.
+    // Legacy tokens without `auth_time` are allowed one migration refresh
+    // that stamps `auth_time` to the current time.
+    let original_auth_time = match claims.auth_time {
+        Some(t) => t,
+        None => {
+            // Migration path: treat now as auth_time for this refresh, then
+            // the new token carries auth_time and the cap is enforced next time.
+            tracing::debug!(
+                sub = %claims.sub,
+                "Legacy token without auth_time — granting migration refresh"
+            );
+            now
+        }
+    };
+
+    // Enforce the maximum session lifetime.
+    let session_age = now - original_auth_time;
+    if session_age > max_session_lifetime_secs() {
+        return AppError::AuthError(
+            "Session has exceeded the maximum lifetime. Please re-authenticate.".to_string(),
+        )
+        .into_response();
+    }
+
+    let new_token = match issue_jwt_at(&claims.sub, Some(original_auth_time)) {
         Ok(t) => t,
         Err(e) => return e.into_response(),
     };
@@ -534,5 +608,106 @@ mod tests {
 
         let response = refresh_token(headers).await;
         assert_eq!(response.status(), axum::http::StatusCode::OK);
+    }
+
+    // ── Issue #1955: Session lifetime cap ────────────────────────────────
+
+    /// A fresh token with `auth_time` set to now must refresh successfully.
+    #[tokio::test]
+    async fn test_refresh_token_within_max_age_succeeds() {
+        ensure_test_jwt_secret();
+        let address = "GBZXN7PIRZGNMHGA72XZTOFGDPTGCLNQUTUZ22DCFPPYGBSRBPHOTWDY";
+        // issue_jwt calls issue_jwt_at(_, None) → auth_time = now.
+        let token = issue_jwt(address).unwrap();
+
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let response = refresh_token(headers).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+    }
+
+    /// A token whose `auth_time` is more than 30 days in the past must be
+    /// rejected with 401.
+    #[tokio::test]
+    async fn test_refresh_token_exceeds_max_session_age_returns_401() {
+        ensure_test_jwt_secret();
+        let address = "GBZXN7PIRZGNMHGA72XZTOFGDPTGCLNQUTUZ22DCFPPYGBSRBPHOTWDY";
+        let now = Utc::now();
+        // Set auth_time 31 days in the past — beyond the 30-day cap.
+        let old_auth_time = (now - Duration::days(31)).timestamp();
+        let token = issue_jwt_at(address, Some(old_auth_time)).unwrap();
+
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let response = refresh_token(headers).await;
+        assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
+    }
+
+    /// A legacy token without `auth_time` must be granted exactly one
+    /// migration refresh (the new token will then carry `auth_time`).
+    #[tokio::test]
+    async fn test_refresh_legacy_token_without_auth_time_migrates() {
+        ensure_test_jwt_secret();
+        let address = "GBZXN7PIRZGNMHGA72XZTOFGDPTGCLNQUTUZ22DCFPPYGBSRBPHOTWDY";
+        let now = Utc::now();
+
+        // Build a legacy token manually: Claims without auth_time.
+        #[derive(serde::Serialize)]
+        struct LegacyClaims {
+            sub: String,
+            iat: i64,
+            exp: i64,
+        }
+        let legacy = LegacyClaims {
+            sub: address.to_string(),
+            iat: now.timestamp(),
+            exp: (now + Duration::hours(24)).timestamp(),
+        };
+        let token = encode(
+            &Header::default(),
+            &legacy,
+            &EncodingKey::from_secret(jwt_secret().as_bytes()),
+        )
+        .unwrap();
+
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        // The migration refresh must succeed with 200.
+        let response = refresh_token(headers).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+    }
+
+    /// `issue_jwt_at` propagates `auth_time` unchanged, and `verify_jwt` can
+    /// round-trip it back out.
+    #[test]
+    fn test_issue_jwt_at_preserves_auth_time() {
+        ensure_test_jwt_secret();
+        let addr = "GBZXN7PIRZGNMHGA72XZTOFGDPTGCLNQUTUZ22DCFPPYGBSRBPHOTWDY";
+        let auth_ts = Utc::now().timestamp() - 3600; // 1 hour ago
+        let token = issue_jwt_at(addr, Some(auth_ts)).unwrap();
+        let claims = verify_jwt(&token).unwrap();
+        assert_eq!(claims.auth_time, Some(auth_ts));
+        assert_eq!(claims.sub, addr);
+    }
+
+    /// `issue_jwt` (the first-issuance wrapper) must populate `auth_time`.
+    #[test]
+    fn test_issue_jwt_sets_auth_time() {
+        ensure_test_jwt_secret();
+        let token = issue_jwt("GBZXN7PIRZGNMHGA72XZTOFGDPTGCLNQUTUZ22DCFPPYGBSRBPHOTWDY").unwrap();
+        let claims = verify_jwt(&token).unwrap();
+        assert!(
+            claims.auth_time.is_some(),
+            "auth_time must be set on first issuance"
+        );
     }
 }

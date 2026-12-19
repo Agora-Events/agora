@@ -1173,45 +1173,69 @@ impl TicketPaymentContract {
     }
 
     /// Confirms a payment after backend verification.
-    pub fn confirm_payment(env: Env, payment_id: String, transaction_hash: String) {
+    ///
+    /// # Errors
+    /// - `PaymentNotFound`      – no record exists for `payment_id`.
+    /// - `InvalidPaymentStatus` – the payment is in a terminal state
+    ///   (`Refunded`, `Failed`, or `CheckedIn`) that cannot transition to
+    ///   `Confirmed`.
+    ///
+    /// Already-`Confirmed` payments are handled idempotently: `Ok(())` is
+    /// returned immediately without mutating storage or emitting a spurious
+    /// `PaymentStatusChanged` event.
+    pub fn confirm_payment(
+        env: Env,
+        payment_id: String,
+        transaction_hash: String,
+    ) -> Result<(), TicketPaymentError> {
         if !is_initialized(&env) {
             panic!("Contract not initialized");
         }
-        require_admin(&env).expect("Admin not set");
-        if let Some(mut payment) = get_payment(&env, payment_id.clone()) {
-            let old_status = payment.status.clone();
-            payment.status = PaymentStatus::Confirmed;
-            payment.confirmed_at = Some(env.ledger().timestamp());
-            payment.transaction_hash = transaction_hash.clone();
+        require_admin(&env)?;
 
-            // Update payment in storage
-            let key = DataKey::Payment(payment_id.clone());
-            env.storage().persistent().set(&key, &payment);
+        let mut payment =
+            get_payment(&env, payment_id.clone()).ok_or(TicketPaymentError::PaymentNotFound)?;
 
-            // Update status index
-            if old_status != PaymentStatus::Confirmed {
-                crate::storage::update_payment_status_index(
-                    &env,
-                    payment.event_id.clone(),
-                    old_status.clone(),
-                    PaymentStatus::Confirmed,
-                    payment_id.clone(),
-                );
-            }
+        let old_status = payment.status.clone();
+
+        // Idempotent: already confirmed → no-op.
+        if old_status == PaymentStatus::Confirmed {
+            return Ok(());
         }
 
-        // Emit confirmation event
+        // Only Pending may transition to Confirmed.
+        if old_status != PaymentStatus::Pending {
+            return Err(TicketPaymentError::InvalidPaymentStatus);
+        }
+
+        payment.status = PaymentStatus::Confirmed;
+        payment.confirmed_at = Some(env.ledger().timestamp());
+        payment.transaction_hash = transaction_hash.clone();
+
+        let key = DataKey::Payment(payment_id.clone());
+        env.storage().persistent().set(&key, &payment);
+
+        crate::storage::update_payment_status_index(
+            &env,
+            payment.event_id.clone(),
+            old_status.clone(),
+            PaymentStatus::Confirmed,
+            payment_id.clone(),
+        );
+
         #[allow(deprecated)]
         env.events().publish(
             (AgoraEvent::PaymentStatusChanged,),
             PaymentStatusChangedEvent {
                 payment_id: payment_id.clone(),
-                old_status: PaymentStatus::Pending,
+                old_status,
                 new_status: PaymentStatus::Confirmed,
                 transaction_hash: transaction_hash.clone(),
                 timestamp: env.ledger().timestamp(),
             },
         );
+
+        Ok(())
     }
 
     /// Requests a refund for a specific payment on behalf of the ticket buyer.

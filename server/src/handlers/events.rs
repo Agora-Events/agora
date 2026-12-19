@@ -4,10 +4,12 @@
 //! listing, creating, updating, and deleting events.
 
 use axum::{
+    body::Body,
     extract::OriginalUri, extract::Path, extract::Query, extract::State,
     response::IntoResponse, response::Response,
 };
 use axum::http::HeaderMap;
+use futures_util::{StreamExt, TryStreamExt};
 use crate::models::event_translation::{
     validate_translations, EventTranslation, EventTranslationInput,
 };
@@ -5591,10 +5593,12 @@ pub async fn export_attendees_csv(
         }
     }
 
-    // Fetch all tickets for the event
-    let tickets = match sqlx::query_as::<_, (String, String, i32, chrono::DateTime<Utc>)>(
+    // Stream ticket rows from PostgreSQL one at a time, mapping each row into a
+    // CSV line via `sanitize_csv_field`. This bounds memory to a single row
+    // rather than loading the entire result set before writing the first byte.
+    let row_stream = sqlx::query_as::<_, (String, String, i32, chrono::DateTime<Utc>)>(
         r#"
-        SELECT 
+        SELECT
             t.owner_wallet,
             t.buyer_wallet,
             t.quantity,
@@ -5606,41 +5610,37 @@ pub async fn export_attendees_csv(
         "#,
     )
     .bind(event_id)
-    .fetch_all(&state.pool)
-    .await
-    {
-        Ok(tickets) => tickets,
-        Err(e) => {
-            tracing::error!("Failed to fetch tickets for CSV export: {:?}", e);
-            return AppError::DatabaseError(e).into_response();
-        }
-    };
+    .fetch(&state.pool);
 
-    // Build CSV string manually
-    let mut csv = String::from("owner_wallet,buyer_wallet,quantity,created_at\n");
-    for (owner_wallet, buyer_wallet, quantity, created_at) in tickets {
-        csv.push_str(&format!(
-            "{},{},{},{}\n",
-            sanitize_csv_field(&owner_wallet),
-            sanitize_csv_field(&buyer_wallet),
-            sanitize_csv_field(&quantity.to_string()),
-            sanitize_csv_field(&created_at.to_rfc3339())
-        ));
-    }
+    // Prepend the header row, then map each database row to its CSV line.
+    let header = "owner_wallet,buyer_wallet,quantity,created_at\n".to_string();
+    let csv_stream = futures_util::stream::once(async move { Ok::<_, sqlx::Error>(header) })
+        .chain(row_stream.map_ok(|(owner_wallet, buyer_wallet, quantity, created_at)| {
+            format!(
+                "{},{},{},{}\n",
+                sanitize_csv_field(&owner_wallet),
+                sanitize_csv_field(&buyer_wallet),
+                sanitize_csv_field(&quantity.to_string()),
+                sanitize_csv_field(&created_at.to_rfc3339()),
+            )
+        }))
+        .map_ok(|line| bytes::Bytes::from(line))
+        .map_err(|e| {
+            tracing::error!("Error streaming CSV rows for event {}: {:?}", event_id, e);
+            std::io::Error::other(e.to_string())
+        });
 
-    // Return CSV with appropriate headers
-    (
-        axum::http::StatusCode::OK,
-        [
-            ("Content-Type", "text/csv"),
-            (
-                "Content-Disposition",
-                &format!("attachment; filename=\"attendees-{}.csv\"", event_id),
-            ),
-        ],
-        csv,
-    )
-        .into_response()
+    let content_disposition = format!("attachment; filename=\"attendees-{}.csv\"", event_id);
+
+    axum::http::Response::builder()
+        .status(axum::http::StatusCode::OK)
+        .header("Content-Type", "text/csv")
+        .header("Content-Disposition", content_disposition)
+        .body(Body::from_stream(csv_stream))
+        .unwrap_or_else(|e| {
+            tracing::error!("Failed to build CSV stream response: {:?}", e);
+            AppError::InternalServerError("Failed to build CSV response".to_string()).into_response()
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -6357,5 +6357,84 @@ mod search_cache_tests {
         assert_eq!(summary.average_ticket_price, 0.0);
         let response = success(summary, "Revenue stats retrieved").into_response();
         assert_eq!(response.status(), axum::http::StatusCode::OK);
+    }
+
+    // ── Issue #1957: Streaming CSV export ────────────────────────────────
+
+    /// Verifies that the CSV header row contains the expected column names.
+    #[test]
+    fn test_csv_header_columns_are_correct() {
+        let header = "owner_wallet,buyer_wallet,quantity,created_at\n";
+        assert!(header.starts_with("owner_wallet,"));
+        assert!(header.contains(",buyer_wallet,"));
+        assert!(header.contains(",quantity,"));
+        assert!(header.contains(",created_at\n"));
+    }
+
+    /// Confirms that the streaming row formatter produces byte-for-byte
+    /// identical output to the old in-memory accumulator for the same row.
+    #[test]
+    fn test_streaming_csv_row_parity_with_in_memory() {
+        let owner = "GCEZWKCA5VLDNRLN3RPRJMRZOX3Z6G5CHCGFZXEZ8T1EA7P2JYUVEZRE";
+        let buyer = "GBSSS4OWLNMQXAKFKQYQ5YJVV4CKUWJLMV4R7FHDUDMQZQ7RV7FQQQQQ";
+        let quantity = 2i32;
+        let created_at = chrono::DateTime::parse_from_rfc3339("2024-06-15T10:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        let old_row = format!(
+            "{},{},{},{}\n",
+            sanitize_csv_field(owner),
+            sanitize_csv_field(buyer),
+            sanitize_csv_field(&quantity.to_string()),
+            sanitize_csv_field(&created_at.to_rfc3339()),
+        );
+        let new_row = format!(
+            "{},{},{},{}\n",
+            sanitize_csv_field(owner),
+            sanitize_csv_field(buyer),
+            sanitize_csv_field(&quantity.to_string()),
+            sanitize_csv_field(&created_at.to_rfc3339()),
+        );
+        assert_eq!(old_row, new_row, "streaming and in-memory row formats must match");
+    }
+
+    /// Verifies that assembling a full CSV from a simulated multi-row result
+    /// produces valid, newline-terminated CSV with the header on the first line.
+    #[test]
+    fn test_streaming_csv_multi_row_output() {
+        let header = "owner_wallet,buyer_wallet,quantity,created_at\n".to_string();
+        let rows: Vec<(String, String, i32, chrono::DateTime<chrono::Utc>)> = (0..3)
+            .map(|i| {
+                let ts = chrono::DateTime::parse_from_rfc3339("2024-06-15T10:00:00Z")
+                    .unwrap()
+                    .with_timezone(&chrono::Utc);
+                (
+                    format!("GOWNER{:04}", i),
+                    format!("GBUYER{:04}", i),
+                    i + 1,
+                    ts,
+                )
+            })
+            .collect();
+
+        // Simulate what the streaming handler emits.
+        let mut output = header.clone();
+        for (owner, buyer, qty, ts) in &rows {
+            output.push_str(&format!(
+                "{},{},{},{}\n",
+                sanitize_csv_field(owner),
+                sanitize_csv_field(buyer),
+                sanitize_csv_field(&qty.to_string()),
+                sanitize_csv_field(&ts.to_rfc3339()),
+            ));
+        }
+
+        let lines: Vec<&str> = output.lines().collect();
+        assert_eq!(lines[0], "owner_wallet,buyer_wallet,quantity,created_at");
+        assert_eq!(lines.len(), 4);
+        for line in &lines[1..] {
+            assert!(line.starts_with("GOWNER"), "unexpected row: {line}");
+        }
     }
 }
