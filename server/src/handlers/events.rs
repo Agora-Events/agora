@@ -6438,3 +6438,221 @@ mod search_cache_tests {
         }
     }
 }
+
+// ── Inventory Threshold Alerts ─────────────────────────────────────────────
+
+use crate::models::event_inventory_alert::{
+    CreateInventoryAlertRequest, EventInventoryAlert, InventoryAlertCheck, InventoryAlertResponse,
+};
+
+/// GET /api/v1/events/:id/inventory-alert
+///
+/// Returns the inventory alert configuration for this event for the
+/// authenticated organizer. Returns 404 if no alert is configured.
+#[utoipa::path(
+    get,
+    path = "/events/{id}/inventory-alert",
+    params!(
+        ("id" = Uuid, Path, description = "Event ID"),
+    ),
+    responses(
+        (status = 200, description = "Inventory alert configuration", body = EventInventoryAlert),
+        (status = 401, description = "Authentication required"),
+        (status = 403, description = "Only the event organizer may view this"),
+        (status = 404, description = "No alert configured for this event"),
+    ),
+    tag = "Events"
+)]
+pub async fn get_inventory_alert(
+    State(state): State<EventState>,
+    headers: HeaderMap,
+    Path(event_id): Path<Uuid>,
+) -> Response {
+    let requester = match verify_organizer_auth(&headers, &state.pool).await {
+        Ok(req) => req,
+        Err(e) => return e.into_response(),
+    };
+
+    // Verify the requester owns this event
+    let event_organizer = match sqlx::query_scalar::<_, Uuid>(
+        "SELECT organizer_id FROM events WHERE id = $1 AND is_flagged = FALSE",
+    )
+    .bind(event_id)
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(Some(org_id)) => org_id,
+        Ok(None) => {
+            return AppError::NotFound(format!("Event with id '{}' not found", event_id))
+                .into_response();
+        }
+        Err(e) => {
+            tracing::error!("Failed to fetch event organizer: {:?}", e);
+            return AppError::DatabaseError(e).into_response();
+        }
+    };
+
+    if requester != event_organizer {
+        return AppError::Unauthorized("Only the event organizer may view this alert config"
+            .to_string())
+            .into_response();
+    }
+
+    let alert = match sqlx::query_as::<_, EventInventoryAlert>(
+        "SELECT * FROM event_inventory_alerts WHERE event_id = $1 AND organizer_id = $2",
+    )
+    .bind(event_id)
+    .bind(requester)
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(Some(alert)) => alert,
+        Ok(None) => {
+            return AppError::NotFound("No inventory alert configured for this event"
+                .to_string())
+            .into_response();
+        }
+        Err(e) => {
+            tracing::error!("Failed to fetch inventory alert: {:?}", e);
+            return AppError::DatabaseError(e).into_response();
+        }
+    };
+
+    success(alert, "Inventory alert configuration retrieved successfully")
+        .into_response()
+}
+
+/// POST /api/v1/events/:id/inventory-alert
+///
+/// Creates or updates the inventory alert configuration for this event.
+/// Organizers can set a threshold (e.g., "alert when 10 tickets remain")
+/// and choose notification channels.
+#[utoipa::path(
+    post,
+    path = "/events/{id}/inventory-alert",
+    params!(
+        ("id" = Uuid, Path, description = "Event ID"),
+    ),
+    request_body = CreateInventoryAlertRequest,
+    responses(
+        (status = 200, description = "Inventory alert configuration created/updated", body = EventInventoryAlert),
+        (status = 400, description = "Invalid request body"),
+        (status = 401, description = "Authentication required"),
+        (status = 403, description = "Only the event organizer may configure alerts"),
+        (status = 404, description = "Event not found"),
+    ),
+    tag = "Events"
+)]
+pub async fn upsert_inventory_alert(
+    State(state): State<EventState>,
+    headers: HeaderMap,
+    Path(event_id): Path<Uuid>,
+    ValidatedJson(request): ValidatedJson<CreateInventoryAlertRequest>,
+) -> Response {
+    let requester = match verify_organizer_auth(&headers, &state.pool).await {
+        Ok(req) => req,
+        Err(e) => return e.into_response(),
+    };
+
+    // Verify the requester owns this event
+    let event_organizer = match sqlx::query_scalar::<_, Uuid>(
+        "SELECT organizer_id FROM events WHERE id = $1 AND is_flagged = FALSE",
+    )
+    .bind(event_id)
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(Some(org_id)) => org_id,
+        Ok(None) => {
+            return AppError::NotFound(format!("Event with id '{}' not found", event_id))
+                .into_response();
+        }
+        Err(e) => {
+            tracing::error!("Failed to fetch event organizer: {:?}", e);
+            return AppError::DatabaseError(e).into_response();
+        }
+    };
+
+    if requester != event_organizer {
+        return AppError::Unauthorized("Only the event organizer may configure this alert"
+            .to_string())
+            .into_response();
+    }
+
+    // Validate threshold (e.g., between 0 and 10000)
+    if request.threshold_remaining < 0 || request.threshold_remaining > 10000 {
+        return AppError::InvalidRequest(
+            "threshold_remaining must be between 0 and 10000".to_string(),
+        )
+        .into_response();
+    }
+
+    // Validate notification channels
+    let valid_channels = ["push", "email"];
+    for channel in &request.notification_channels {
+        if !valid_channels.contains(&channel.as_str()) {
+            return AppError::InvalidRequest(format!(
+                "Invalid notification channel '{}'. Valid channels: {}",
+                channel,
+                valid_channels.join(", ")
+            ))
+            .into_response();
+        }
+    }
+
+    // Insert or update the alert configuration
+    let alert = match sqlx::query_as::<_, EventInventoryAlert>(
+        r#"
+        INSERT INTO event_inventory_alerts (
+            event_id,
+            organizer_id,
+            threshold_remaining,
+            notification_channels,
+            is_enabled
+        )
+        VALUES ($1, $2, $3, $4, $5)
+        ON CONFLICT (event_id, organizer_id) DO UPDATE SET
+            threshold_remaining = EXCLUDED.threshold_remaining,
+            notification_channels = EXCLUDED.notification_channels,
+            is_enabled = EXCLUDED.is_enabled,
+            updated_at = NOW()
+        RETURNING *
+        "#,
+    )
+    .bind(event_id)
+    .bind(requester)
+    .bind(request.threshold_remaining)
+    .bind(&request.notification_channels)
+    .bind(request.is_enabled)
+    .fetch_one(&state.pool)
+    .await
+    {
+        Ok(alert) => alert,
+        Err(e) => {
+            tracing::error!("Failed to upsert inventory alert: {:?}", e);
+            return AppError::DatabaseError(e).into_response();
+        }
+    };
+
+    success(
+        alert,
+        &format!(
+            "Inventory alert configured (threshold: {} tickets remaining)",
+            alert.threshold_remaining
+        ),
+    )
+    .into_response()
+}
+
+/// Helper function to verify organizer authentication
+async fn verify_organizer_auth(
+    headers: &HeaderMap,
+    pool: &PgPool,
+) -> Result<Uuid, AppError> {
+    // This would typically verify the JWT or API key and return the organizer ID
+    // For now, this is a placeholder that should be implemented based on
+    // how organizer authentication is done elsewhere in the codebase
+    Err(AppError::Unauthorized(
+        "Organizer authentication not yet implemented".to_string(),
+    ))
+}
