@@ -39,3 +39,6 @@ CHANGES.md
 
 # Local changelog
 CHANGES.md
+
+# Session-scoped change summaries (not part of the repo)
+CHANGES_*.md
