@@ -9,8 +9,8 @@
  * tokens here; that is handled by the seller notification hook.
  */
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { View, Text, StyleSheet, ScrollView, ActivityIndicator } from 'react-native';
-import { useLocalSearchParams, useRouter, useFocusEffect } from 'expo-router';
+import { View, Text, StyleSheet, ScrollView, ActivityIndicator, Image } from 'react-native';
+import { useLocalSearchParams, useRouter, useFocusEffect, Redirect } from 'expo-router';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import Colors from '@/constants/Colors';
 import Button from '@/components/ui/Button';
@@ -26,9 +26,20 @@ import {
   type WaitlistStatus,
   MarketplaceApiError,
 } from '@/services/marketplaceApi';
+import { Alert } from 'react-native';
 
 /** AsyncStorage key for an event's liked/saved status (issue #1552). */
 const likedStorageKey = (eventId: string) => `agora.event.liked.${eventId}`;
+
+/**
+ * Validates if the provided string is a valid UUID
+ * Accepts UUIDs in standard format: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+ */
+function isValidUUID(id: string | string[]): boolean {
+  const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  const eventId = Array.isArray(id) ? id[0] : id;
+  return uuidRegex.test(eventId || '');
+}
 
 function waitlistLabel(status: WaitlistStatus, position: number | null): string {
   switch (status) {
@@ -48,6 +59,13 @@ export default function EventDetailsScreen() {
   const router = useRouter();
   const { token } = useAuth();
 
+  // Validate event ID format
+  if (!isValidUUID(id)) {
+    console.warn('Invalid event ID format:', id);
+    // Return null to show the +not-found route
+    return null;
+  }
+
   const getEventTitle = (eventId: string) => {
     switch (eventId) {
       case '1': return 'Stellar Meridian 2026';
@@ -57,8 +75,8 @@ export default function EventDetailsScreen() {
     }
   };
 
-  const title = getEventTitle(id as string);
-  const eventId = (id as string) ?? '1';
+  const eventId = Array.isArray(id) ? id[0] : id;
+  const title = getEventTitle(eventId);
 
   const baseTiers = useMemo(() => getTiersForEvent(eventId), [eventId]);
   const { tiers, isLive } = useLiveTicketInventory({
@@ -198,7 +216,7 @@ export default function EventDetailsScreen() {
           onPress={() => {
             router.push({
               pathname: '/checkout',
-              params: { eventId: id, eventTitle: title }
+              params: { eventId: eventId, eventTitle: title }
             });
           }}
           style={styles.actionButton}
