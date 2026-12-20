@@ -26,6 +26,8 @@ import {
   type WaitlistStatus,
   MarketplaceApiError,
 } from '@/services/marketplaceApi';
+import { addEventToCalendar, calendarStorageKey } from '@/services/eventCalendar';
+import * as Linking from 'expo-linking';
 import { Alert } from 'react-native';
 
 /** AsyncStorage key for an event's liked/saved status (issue #1552). */
@@ -89,14 +91,53 @@ export default function EventDetailsScreen() {
   const isSoldOut = remaining === 0;
 
   const [liked, setLiked] = useState(false);
+  const [calendarLoading, setCalendarLoading] = useState(false);
+  const [calendarSaved, setCalendarSaved] = useState(false);
+  const [calendarFeedback, setCalendarFeedback] = useState<string | null>(null);
 
   useEffect(() => {
     let isMounted = true;
     AsyncStorage.getItem(likedStorageKey(eventId))
       .then((value: string | null) => { if (isMounted) setLiked(value === 'true'); })
       .catch(() => {});
+    AsyncStorage.getItem(calendarStorageKey(eventId))
+      .then((value: string | null) => { if (isMounted && value) setCalendarSaved(true); })
+      .catch(() => {});
     return () => { isMounted = false; };
   }, [eventId]);
+
+  const handleAddToCalendar = useCallback(async () => {
+    if (calendarLoading) return;
+    setCalendarLoading(true);
+    setCalendarFeedback(null);
+    try {
+      const result = await addEventToCalendar({
+        eventId,
+        title,
+        startTime: '2026-10-15T09:00:00.000Z',
+        endTime: '2026-10-15T17:00:00.000Z',
+        timeZone: 'Europe/London',
+        venue: 'London Science Center, London, UK',
+      });
+      setCalendarFeedback(result.message);
+      if (result.status === 'added' || result.status === 'already_added' || result.status === 'fallback_opened') {
+        setCalendarSaved(true);
+      } else if (result.status === 'permission_denied' && result.fallbackUrl) {
+        const fallbackUrl = result.fallbackUrl;
+        Alert.alert('Calendar Permission Needed', result.message, [
+          { text: 'Cancel', style: 'cancel' },
+          {
+            text: 'Open Web Calendar',
+            onPress: () => {
+              Linking.openURL(fallbackUrl).catch(() => {});
+            },
+          },
+        ]);
+      }
+    } finally {
+      setCalendarLoading(false);
+    }
+  }, [calendarLoading, eventId, title]);
 
   const handleLikeChange = useCallback(
     (next: boolean) => {
@@ -221,6 +262,36 @@ export default function EventDetailsScreen() {
           }}
           style={styles.actionButton}
         />
+
+        <Button
+          testID="event-add-calendar-button"
+          title={
+            calendarLoading
+              ? 'Saving to Calendar…'
+              : calendarSaved
+              ? 'Saved to Calendar'
+              : 'Add to Calendar'
+          }
+          variant="outline"
+          disabled={calendarLoading}
+          loading={calendarLoading}
+          onPress={handleAddToCalendar}
+          accessibilityRole="button"
+          accessibilityLabel={calendarSaved ? 'Event saved to calendar' : 'Add event to calendar'}
+          accessibilityHint="Saves this event's date, time zone, venue, and link to your calendar"
+          style={styles.actionButton}
+        />
+
+        {calendarFeedback ? (
+          <View
+            testID="event-calendar-feedback"
+            style={styles.waitlistBadge}
+            accessibilityRole="alert"
+            accessibilityLiveRegion="polite"
+          >
+            <Text style={styles.waitlistBadgeText}>{calendarFeedback}</Text>
+          </View>
+        ) : null}
 
         {/* ── Waitlist — Issue #1920 ───────────────────────────────────── */}
         {isSoldOut && token && (
