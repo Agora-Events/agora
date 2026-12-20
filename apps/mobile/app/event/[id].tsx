@@ -9,9 +9,10 @@
  * tokens here; that is handled by the seller notification hook.
  */
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { View, Text, StyleSheet, ScrollView, ActivityIndicator, Image } from 'react-native';
-import { useLocalSearchParams, useRouter, useFocusEffect, Redirect } from 'expo-router';
+import { View, Text, StyleSheet, ScrollView, ActivityIndicator, Share, Alert } from 'react-native';
+import { useLocalSearchParams, useRouter, useFocusEffect } from 'expo-router';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as Calendar from 'expo-calendar';
 import Colors from '@/constants/Colors';
 import Button from '@/components/ui/Button';
 import LikeableBanner from '@/components/LikeableBanner';
@@ -26,7 +27,6 @@ import {
   type WaitlistStatus,
   MarketplaceApiError,
 } from '@/services/marketplaceApi';
-import { Alert } from 'react-native';
 
 /** AsyncStorage key for an event's liked/saved status (issue #1552). */
 const likedStorageKey = (eventId: string) => `agora.event.liked.${eventId}`;
@@ -77,6 +77,7 @@ export default function EventDetailsScreen() {
 
   const eventId = Array.isArray(id) ? id[0] : id;
   const title = getEventTitle(eventId);
+  const eventUrl = `https://agora.events/event/${eventId}`;
 
   const baseTiers = useMemo(() => getTiersForEvent(eventId), [eventId]);
   const { tiers, isLive } = useLiveTicketInventory({
@@ -105,6 +106,61 @@ export default function EventDetailsScreen() {
     },
     [eventId]
   );
+
+  // ── Share action — Issue #2032 ────────────────────────────────────────────
+  const handleShare = useCallback(async () => {
+    try {
+      await Share.share({ message: `${title} — ${eventUrl}`, url: eventUrl });
+    } catch {
+      // Share sheet dismissed or unavailable — no action needed
+    }
+  }, [title, eventUrl]);
+
+  // ── Add to calendar — Issue #2033 ─────────────────────────────────────────
+  const calendarKeyFor = (eid: string) => `agora.event.calendarId.${eid}`;
+
+  const handleAddToCalendar = useCallback(async () => {
+    const { status } = await Calendar.requestCalendarPermissionsAsync();
+    if (status !== 'granted') {
+      Alert.alert('Permission needed', 'Calendar access was denied. Enable it in Settings to save events.');
+      return;
+    }
+
+    // Prevent duplicates — if we already saved this event, skip
+    const existing = await AsyncStorage.getItem(calendarKeyFor(eventId));
+    if (existing) {
+      Alert.alert('Already saved', 'This event is already in your calendar.');
+      return;
+    }
+
+    try {
+      const calendars = await Calendar.getCalendarsAsync(Calendar.EntityTypes.EVENT);
+      const writable = calendars.find((c) => c.allowsModifications);
+      if (!writable) {
+        Alert.alert('No calendar found', 'No writable calendar was found on this device.');
+        return;
+      }
+
+      // Event details — using the hardcoded data that is displayed on screen
+      const start = new Date('2026-10-15T09:00:00');
+      const end = new Date('2026-10-15T18:00:00');
+
+      const calEventId = await Calendar.createEventAsync(writable.id, {
+        title,
+        startDate: start,
+        endDate: end,
+        timeZone: 'Europe/London',
+        location: 'London Science Center, London, UK',
+        notes: eventUrl,
+        url: eventUrl,
+      });
+
+      await AsyncStorage.setItem(calendarKeyFor(eventId), calEventId);
+      Alert.alert('Saved!', `"${title}" has been added to your calendar.`);
+    } catch {
+      Alert.alert('Error', 'Could not add the event to your calendar. Please try again.');
+    }
+  }, [eventId, title, eventUrl]);
 
   // ── Waitlist state — Issue #1920 ──────────────────────────────────────────
   const [waitlistEntry, setWaitlistEntry] = useState<WaitlistEntry | null>(null);
@@ -220,6 +276,24 @@ export default function EventDetailsScreen() {
             });
           }}
           style={styles.actionButton}
+        />
+
+        {/* Share — Issue #2032 */}
+        <Button
+          title="Share Event"
+          onPress={handleShare}
+          style={styles.actionButton}
+          accessibilityLabel="Share this event"
+          accessibilityHint="Opens the native share sheet to share the event link"
+        />
+
+        {/* Add to Calendar — Issue #2033 */}
+        <Button
+          title="Add to Calendar"
+          onPress={handleAddToCalendar}
+          style={styles.actionButton}
+          accessibilityLabel="Add event to calendar"
+          accessibilityHint="Saves the event date and location to your device calendar"
         />
 
         {/* ── Waitlist — Issue #1920 ───────────────────────────────────── */}

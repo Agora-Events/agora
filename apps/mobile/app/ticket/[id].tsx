@@ -417,8 +417,8 @@ export default function TicketDetailsScreen() {
             <Text style={styles.value}>{formatTicketDate(ticket.eventStartTime)}</Text>
           </View>
           <View>
-            <Text style={styles.label}>Section/Seat</Text>
-            <Text style={styles.value}>{ticket.ticketTierName ?? 'Ticket tier unavailable'}</Text>
+            <Text style={styles.label}>Ticket Tier</Text>
+            <Text style={styles.value}>{ticket.ticketTierName ?? 'General Admission'}</Text>
           </View>
         </View>
         <View style={styles.txContainer}>

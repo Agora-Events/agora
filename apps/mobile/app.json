@@ -73,6 +73,12 @@
       "expo-router",
       "expo-local-authentication",
       [
+        "expo-calendar",
+        {
+          "calendarPermission": "Agora needs calendar access to save event dates."
+        }
+      ],
+      [
         "expo-camera",
         {
           "cameraPermission": "Agora uses the camera to scan attendee ticket QR codes at the gate."

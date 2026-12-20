@@ -131,10 +131,16 @@ export default function TicketsScreen() {
           <Text style={[styles.value, { color: theme.text }]}>{ticket.date}</Text>
         </View>
         <View>
-          <Text style={[styles.label, { color: theme.icon }]}>Section/Seat</Text>
-          <Text style={[styles.value, { color: theme.text }]}>{ticket.seat}</Text>
+          <Text style={[styles.label, { color: theme.icon }]}>Ticket Tier</Text>
+          <Text style={[styles.value, { color: theme.text }]}>{ticket.seat || 'General Admission'}</Text>
         </View>
       </View>
+      {ticket.status ? (
+        <View style={styles.admissionRow}>
+          <Text style={[styles.label, { color: theme.icon }]}>Admission</Text>
+          <Text style={[styles.value, { color: theme.text }]}>{ticket.status}</Text>
+        </View>
+      ) : null}
 
       <View style={[styles.txContainer, { borderTopColor: theme.border }]}>
         <Text style={[styles.txLabel, { color: theme.icon }]}>Transaction Hash</Text>
@@ -415,6 +421,9 @@ const styles = StyleSheet.create({
   txContainer: {
     borderTopWidth: 1,
     paddingTop: 12,
+  },
+  admissionRow: {
+    marginBottom: 12,
   },
   txLabel: {
     fontSize: 11,
