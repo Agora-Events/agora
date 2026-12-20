@@ -14,66 +14,17 @@ import Colors from '@/constants/Colors';
 import Button from '@/components/ui/Button';
 import { useEventCreationForm } from '@/hooks/useEventCreationForm';
 import { useAuth } from '@/hooks/useAuth';
+import {
+  inferImageMimeType,
+  isValidUploadedImageUrl,
+  uploadCoverImage,
+  validateCoverImage,
+} from '@/services/coverImageUpload';
 import { ProgressBar } from './step-1-basics';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
 const API_BASE_URL = process.env.EXPO_PUBLIC_API_URL ?? 'http://localhost:8080';
-
-// ─── Image Upload Helper ──────────────────────────────────────────────────────
-
-/**
- * Uploads a local image file to the backend S3 endpoint
- * `POST /api/v1/upload/image` (multipart/form-data).
- *
- * Reports progress via the onProgress callback (0–100).
- * Returns the public URL on success, throws on failure.
- */
-async function uploadImageBinary(
-  fileUri: string,
-  mimeType: string,
-  token: string,
-  onProgress: (pct: number) => void,
-): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', `${API_BASE_URL}/api/v1/upload/image`);
-    xhr.setRequestHeader('Authorization', `Bearer ${token}`);
-
-    xhr.upload.onprogress = (e) => {
-      if (e.lengthComputable) {
-        onProgress(Math.round((e.loaded / e.total) * 100));
-      }
-    };
-
-    xhr.onload = () => {
-      if (xhr.status >= 200 && xhr.status < 300) {
-        try {
-          const body = JSON.parse(xhr.responseText);
-          resolve(body.data?.url ?? body.url);
-        } catch {
-          reject(new Error('Invalid JSON from upload endpoint'));
-        }
-      } else {
-        reject(new Error(`Upload failed: ${xhr.status} ${xhr.responseText}`));
-      }
-    };
-
-    xhr.onerror = () => reject(new Error('Network error during upload'));
-    xhr.ontimeout = () => reject(new Error('Upload timed out'));
-    xhr.timeout = 60_000;
-
-    const formData = new FormData();
-    // React Native FormData accepts { uri, type, name } for file fields
-    formData.append('file', {
-      uri: fileUri,
-      type: mimeType,
-      name: `cover.${mimeType === 'image/png' ? 'png' : 'jpg'}`,
-    } as unknown as Blob);
-
-    xhr.send(formData);
-  });
-}
 
 // ─── Register Event API ───────────────────────────────────────────────────────
 
@@ -132,6 +83,7 @@ async function signSorobanRegisterEvent(eventId: string): Promise<string> {
 // ─── Step 4 Screen ────────────────────────────────────────────────────────────
 
 type SubmitStatus = 'idle' | 'uploading' | 'creating' | 'signing' | 'done' | 'error';
+type ImageUploadState = 'idle' | 'uploading' | 'uploaded' | 'error';
 
 export default function Step4Review() {
   const router = useRouter();
@@ -141,6 +93,13 @@ export default function Step4Review() {
   const [status, setStatus] = React.useState<SubmitStatus>('idle');
   const [uploadProgress, setUploadProgress] = React.useState(0);
   const [errorMsg, setErrorMsg] = React.useState('');
+  const [imageMimeType, setImageMimeType] = React.useState<string>('image/jpeg');
+  const [imageDimensions, setImageDimensions] = React.useState<{ width: number; height: number } | null>(null);
+  const [imageValidationError, setImageValidationError] = React.useState<string | null>(null);
+  const [imageUploadState, setImageUploadState] = React.useState<ImageUploadState>(
+    form.coverImageUrl && isValidUploadedImageUrl(form.coverImageUrl) ? 'uploaded' : 'idle'
+  );
+  const [imageUploadError, setImageUploadError] = React.useState<string | null>(null);
   const progressAnim = React.useRef(new Animated.Value(0)).current;
 
   // ── Animate progress bar ──────────────────────────────────────────────────
@@ -152,9 +111,44 @@ export default function Step4Review() {
     }).start();
   }, [uploadProgress, progressAnim]);
 
+  const performImageUpload = React.useCallback(
+    async (uri: string, mimeType: string): Promise<string | null> => {
+      if (!token) {
+        setImageUploadState('error');
+        setImageUploadError('Please log in before uploading a cover image.');
+        return null;
+      }
+
+      setImageUploadState('uploading');
+      setImageUploadError(null);
+      setUploadProgress(0);
+
+      try {
+        const uploadedUrl = await uploadCoverImage(uri, mimeType, token, (pct) => {
+          setUploadProgress(pct);
+        });
+        form.setCoverImageUrl(uploadedUrl);
+        setUploadProgress(100);
+        setImageUploadState('uploaded');
+        return uploadedUrl;
+      } catch (err: unknown) {
+        form.setCoverImageUrl(null);
+        setImageUploadState('error');
+        setImageUploadError(
+          err instanceof Error ? err.message : 'Cover image upload failed. Please retry.'
+        );
+        return null;
+      }
+    },
+    [form, token]
+  );
+
   // ── Image picker ─────────────────────────────────────────────────────────
 
   const pickImage = async () => {
+    setImageValidationError(null);
+    setImageUploadError(null);
+
     try {
       // Dynamic import so the module is only required when called
       // (avoids crashing on platforms where expo-image-picker isn't linked)
@@ -172,17 +166,57 @@ export default function Step4Review() {
         mediaTypes: ImagePicker.MediaTypeOptions.Images,
         allowsEditing: true,
         aspect: [16, 9],
-        quality: 0.6, // compress to ~60 % quality to reduce bandwidth
+        quality: 0.7,
       });
 
       if (!result.canceled && result.assets?.[0]) {
         const asset = result.assets[0];
+        const validation = validateCoverImage({
+          uri: asset.uri,
+          width: asset.width,
+          height: asset.height,
+          fileSize: asset.fileSize,
+          mimeType: asset.mimeType,
+        });
+
+        if (!validation.valid) {
+          setImageValidationError(validation.message);
+          return;
+        }
+
+        setImageMimeType(validation.mimeType);
+        setImageDimensions(
+          typeof asset.width === 'number' && typeof asset.height === 'number'
+            ? { width: asset.width, height: asset.height }
+            : null
+        );
         form.setCoverImageUri(asset.uri);
         form.setCoverImageUrl(null); // reset previously uploaded URL
+        setImageUploadState('idle');
+
+        if (token) {
+          await performImageUpload(asset.uri, validation.mimeType);
+        }
       }
     } catch {
       Alert.alert('Error', 'Failed to open image library.');
     }
+  };
+
+  const handleRetryImageUpload = async () => {
+    if (!form.coverImageUri) return;
+    const mime = inferImageMimeType(form.coverImageUri, imageMimeType);
+    await performImageUpload(form.coverImageUri, mime);
+  };
+
+  const handleRemoveImage = () => {
+    form.setCoverImageUri(null);
+    form.setCoverImageUrl(null);
+    setImageDimensions(null);
+    setImageValidationError(null);
+    setImageUploadError(null);
+    setImageUploadState('idle');
+    setUploadProgress(0);
   };
 
   // ── Submit ────────────────────────────────────────────────────────────────
@@ -197,20 +231,31 @@ export default function Step4Review() {
     setErrorMsg('');
 
     try {
-      // 1. Upload cover image if selected but not yet uploaded
-      let finalImageUrl = form.coverImageUrl;
+      // 1. Ensure any selected cover image has a valid uploaded remote URL.
+      // A failed upload MUST NOT publish a broken or local image URL.
+      let finalImageUrl: string | null =
+        form.coverImageUrl && isValidUploadedImageUrl(form.coverImageUrl)
+          ? form.coverImageUrl
+          : null;
+
       if (form.coverImageUri && !finalImageUrl) {
+        if (imageUploadState === 'error') {
+          const message =
+            'Cover image upload failed. Retry the upload, replace the image, or remove it before publishing.';
+          setErrorMsg(message);
+          setStatus('error');
+          return;
+        }
+
         setStatus('uploading');
-        setUploadProgress(0);
-        const mimeType = form.coverImageUri.endsWith('.png') ? 'image/png' : 'image/jpeg';
-        finalImageUrl = await uploadImageBinary(
-          form.coverImageUri,
-          mimeType,
-          token,
-          (pct) => setUploadProgress(pct),
-        );
-        form.setCoverImageUrl(finalImageUrl);
-        setUploadProgress(100);
+        const mimeType = inferImageMimeType(form.coverImageUri, imageMimeType);
+        const uploadedUrl = await performImageUpload(form.coverImageUri, mimeType);
+        if (!uploadedUrl || !isValidUploadedImageUrl(uploadedUrl)) {
+          throw new Error(
+            'Cover image could not be uploaded. Retry the upload or remove the image before publishing.'
+          );
+        }
+        finalImageUrl = uploadedUrl;
       }
 
       // 2. Build location string for the backend
@@ -276,7 +321,8 @@ export default function Step4Review() {
 
   const handleBack = () => router.back();
 
-  const isSubmitting = ['uploading', 'creating', 'signing'].includes(status);
+  const isSubmitting =
+    ['uploading', 'creating', 'signing'].includes(status) || imageUploadState === 'uploading';
 
   // ── Render ────────────────────────────────────────────────────────────────
 
@@ -293,22 +339,83 @@ export default function Step4Review() {
         Upload a cover image, then review all details before publishing.
       </Text>
 
-      {/* ── Cover image picker ─────────────────────────────────────────── */}
-      <Pressable style={styles.imagePicker} onPress={pickImage} disabled={isSubmitting}>
+      {/* ── Cover image picker & attendee preview ──────────────────────── */}
+      <Pressable
+        testID="cover-image-picker"
+        style={styles.imagePicker}
+        onPress={pickImage}
+        disabled={isSubmitting}
+        accessibilityRole="button"
+        accessibilityLabel={
+          form.coverImageUri ? 'Replace event cover image' : 'Select event cover image'
+        }
+      >
         {form.coverImageUri ? (
-          <Image source={{ uri: form.coverImageUri }} style={styles.coverImage} />
+          <View style={styles.coverPreviewWrapper}>
+            <Image
+              testID="cover-image-preview"
+              source={{ uri: form.coverImageUri }}
+              style={styles.coverImage}
+              accessibilityLabel="Selected event cover image preview"
+            />
+            <View style={styles.coverPreviewOverlay}>
+              <Text style={styles.coverPreviewTitle} numberOfLines={1}>
+                {form.title || 'Event Cover Preview'}
+              </Text>
+              {imageDimensions ? (
+                <Text style={styles.coverPreviewMeta}>
+                  {imageDimensions.width} × {imageDimensions.height} px
+                </Text>
+              ) : null}
+            </View>
+          </View>
         ) : (
           <View style={styles.imagePickerPlaceholder}>
             <Text style={styles.imagePickerIcon}>🖼</Text>
             <Text style={styles.imagePickerLabel}>Tap to select cover image</Text>
-            <Text style={styles.imagePickerHint}>Recommended: 1600 × 900 px (16:9)</Text>
+            <Text style={styles.imagePickerHint}>
+              Minimum 640 × 360 px (16:9 recommended) · Max 5 MB
+            </Text>
           </View>
         )}
       </Pressable>
 
+      {/* ── Cover image actions (replace / remove) ─────────────────────── */}
+      {form.coverImageUri ? (
+        <View style={styles.imageActionRow}>
+          <Button
+            testID="cover-image-replace-button"
+            title="Replace Image"
+            variant="outline"
+            onPress={pickImage}
+            disabled={isSubmitting}
+            style={styles.imageActionBtn}
+          />
+          <Button
+            testID="cover-image-remove-button"
+            title="Remove Image"
+            variant="secondary"
+            onPress={handleRemoveImage}
+            disabled={isSubmitting}
+            style={styles.imageActionBtn}
+          />
+        </View>
+      ) : null}
+
+      {/* ── Validation error ───────────────────────────────────────────── */}
+      {imageValidationError ? (
+        <View
+          testID="cover-image-validation-error"
+          style={styles.imageErrorCard}
+          accessibilityRole="alert"
+        >
+          <Text style={styles.imageErrorText}>{imageValidationError}</Text>
+        </View>
+      ) : null}
+
       {/* ── Upload progress bar ────────────────────────────────────────── */}
-      {status === 'uploading' && (
-        <View style={styles.progressContainer}>
+      {(status === 'uploading' || imageUploadState === 'uploading') && (
+        <View style={styles.progressContainer} testID="cover-image-upload-progress">
           <View style={styles.progressTrack}>
             <Animated.View
               style={[
@@ -322,9 +429,34 @@ export default function Step4Review() {
               ]}
             />
           </View>
-          <Text style={styles.progressLabel}>Uploading… {uploadProgress}%</Text>
+          <Text style={styles.progressLabel}>Uploading cover image… {uploadProgress}%</Text>
         </View>
       )}
+
+      {/* ── Upload success indicator ───────────────────────────────────── */}
+      {form.coverImageUri && imageUploadState === 'uploaded' && form.coverImageUrl ? (
+        <View testID="cover-image-uploaded-badge">
+          <StatusBadge text="✅ Cover image uploaded and ready" color="#34C759" />
+        </View>
+      ) : null}
+
+      {/* ── Upload error with retry action ─────────────────────────────── */}
+      {form.coverImageUri && imageUploadState === 'error' && imageUploadError ? (
+        <View
+          testID="cover-image-upload-error"
+          style={styles.imageErrorCard}
+          accessibilityRole="alert"
+        >
+          <Text style={styles.imageErrorText}>{imageUploadError}</Text>
+          <Button
+            testID="cover-image-retry-button"
+            title="Retry Upload"
+            onPress={handleRetryImageUpload}
+            disabled={isSubmitting}
+            style={styles.retryUploadBtn}
+          />
+        </View>
+      ) : null}
 
       {/* ── Summary cards ──────────────────────────────────────────────── */}
       <SummarySection title="Basic Details">
@@ -464,7 +596,51 @@ const styles = StyleSheet.create({
   imagePickerIcon: { fontSize: 40 },
   imagePickerLabel: { fontSize: 15, color: Colors.primaryText, fontWeight: '600' },
   imagePickerHint: { fontSize: 12, color: Colors.secondaryText },
+  coverPreviewWrapper: { position: 'relative', width: '100%' },
   coverImage: { width: '100%', height: 200, resizeMode: 'cover' },
+  coverPreviewOverlay: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    backgroundColor: 'rgba(15, 15, 16, 0.72)',
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  coverPreviewTitle: {
+    color: Colors.primaryText,
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  coverPreviewMeta: {
+    color: Colors.secondaryText,
+    fontSize: 11,
+    marginTop: 2,
+  },
+  imageActionRow: {
+    flexDirection: 'row',
+    gap: 10,
+    marginBottom: 16,
+  },
+  imageActionBtn: {
+    flex: 1,
+  },
+  imageErrorCard: {
+    backgroundColor: '#FF3B3022',
+    borderWidth: 1,
+    borderColor: '#FF3B3066',
+    borderRadius: 10,
+    padding: 12,
+    marginBottom: 16,
+  },
+  imageErrorText: {
+    color: '#FF3B30',
+    fontSize: 13,
+    lineHeight: 19,
+  },
+  retryUploadBtn: {
+    marginTop: 10,
+  },
 
   progressContainer: { marginBottom: 16 },
   progressTrack: {
