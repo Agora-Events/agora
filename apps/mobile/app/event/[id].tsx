@@ -26,6 +26,7 @@ import {
   type WaitlistStatus,
   MarketplaceApiError,
 } from '@/services/marketplaceApi';
+import { shareEvent } from '@/services/eventShare';
 import { Alert } from 'react-native';
 
 /** AsyncStorage key for an event's liked/saved status (issue #1552). */
@@ -89,6 +90,24 @@ export default function EventDetailsScreen() {
   const isSoldOut = remaining === 0;
 
   const [liked, setLiked] = useState(false);
+  const [sharing, setSharing] = useState(false);
+  const [shareError, setShareError] = useState<string | null>(null);
+
+  const handleShareEvent = useCallback(async () => {
+    if (sharing) return;
+    setSharing(true);
+    setShareError(null);
+    try {
+      const result = await shareEvent(eventId, title);
+      if (result.status === 'error') {
+        const message = result.errorMessage ?? 'Unable to share this event right now.';
+        setShareError(message);
+        Alert.alert('Unable to Share', message);
+      }
+    } finally {
+      setSharing(false);
+    }
+  }, [eventId, sharing, title]);
 
   useEffect(() => {
     let isMounted = true;
@@ -221,6 +240,25 @@ export default function EventDetailsScreen() {
           }}
           style={styles.actionButton}
         />
+
+        <Button
+          testID="event-share-button"
+          title={sharing ? 'Sharing…' : 'Share Event'}
+          variant="outline"
+          disabled={sharing}
+          loading={sharing}
+          onPress={handleShareEvent}
+          accessibilityRole="button"
+          accessibilityLabel="Share Event"
+          accessibilityHint="Opens the native share sheet with this event's public link"
+          style={styles.actionButton}
+        />
+
+        {shareError ? (
+          <View style={styles.waitlistError} accessibilityRole="alert" testID="event-share-error">
+            <Text style={styles.waitlistErrorText}>{shareError}</Text>
+          </View>
+        ) : null}
 
         {/* ── Waitlist — Issue #1920 ───────────────────────────────────── */}
         {isSoldOut && token && (
