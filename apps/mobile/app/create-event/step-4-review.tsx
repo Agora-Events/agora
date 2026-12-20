@@ -8,8 +8,9 @@ import {
   Alert,
   Image,
   Animated,
+  BackHandler,
 } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useRouter, useFocusEffect } from 'expo-router';
 import Colors from '@/constants/Colors';
 import Button from '@/components/ui/Button';
 import { useEventCreationForm } from '@/hooks/useEventCreationForm';
@@ -274,9 +275,25 @@ export default function Step4Review() {
     }
   };
 
-  const handleBack = () => router.back();
-
   const isSubmitting = ['uploading', 'creating', 'signing'].includes(status);
+
+  const handleBack = React.useCallback(() => {
+    form.goToStep(3);
+    router.back();
+  }, [form, router]);
+
+  // Android system-back on step 4 goes to step 3 (same as the in-app Back button).
+  // Back is blocked while a submission is in progress to prevent partial state.
+  useFocusEffect(
+    React.useCallback(() => {
+      const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+        if (isSubmitting) return true; // block back during submission
+        handleBack();
+        return true;
+      });
+      return () => subscription.remove();
+    }, [handleBack, isSubmitting]),
+  );
 
   // ── Render ────────────────────────────────────────────────────────────────
 

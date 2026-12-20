@@ -5,8 +5,9 @@ import {
   StyleSheet,
   ScrollView,
   Pressable,
+  BackHandler,
 } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useRouter, useFocusEffect } from 'expo-router';
 import Colors from '@/constants/Colors';
 import Input from '@/components/ui/Input';
 import Button from '@/components/ui/Button';
@@ -68,6 +69,23 @@ export default function Step2Location() {
   const [virtualLink, setVirtualLink] = React.useState(form.virtualLink);
   const [errors, setErrors] = React.useState<Errors>({});
 
+  const handleBack = React.useCallback(() => {
+    form.setStep2({ locationType, venueName, venueAddress, virtualLink });
+    form.goToStep(1);
+    router.back();
+  }, [form, locationType, venueName, venueAddress, virtualLink, router]);
+
+  // Android system-back on step 2 goes to step 1 (same as the in-app Back button).
+  useFocusEffect(
+    React.useCallback(() => {
+      const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+        handleBack();
+        return true;
+      });
+      return () => subscription.remove();
+    }, [handleBack]),
+  );
+
   const handleNext = () => {
     const errs = validate(locationType, venueName, venueAddress, virtualLink);
     if (Object.keys(errs).length > 0) {
@@ -77,11 +95,6 @@ export default function Step2Location() {
     form.setStep2({ locationType, venueName, venueAddress, virtualLink });
     form.goToStep(3);
     router.push('/create-event/step-3-tickets');
-  };
-
-  const handleBack = () => {
-    form.setStep2({ locationType, venueName, venueAddress, virtualLink });
-    router.back();
   };
 
   return (
