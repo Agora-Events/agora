@@ -263,6 +263,15 @@ function AppNavigation() {
           }}
         />
         <Stack.Screen
+          name="create-event/preview"
+          options={{
+            title: 'Event Preview',
+            headerStyle,
+            headerTintColor,
+            headerShadowVisible: false,
+          }}
+        />
+        <Stack.Screen
           name="organizer/staking"
           options={{
             title: 'Organizer Staking',

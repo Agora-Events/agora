@@ -380,6 +380,19 @@ export default function Step4Review() {
         <StatusBadge text={`❌ ${errorMsg}`} color={Colors.accentRed} />
       )}
 
+      {/* ── Attendee draft preview action (#2028) ──────────────────────── */}
+      <Button
+        testID="review-preview-draft-button"
+        title="Preview as Attendee"
+        variant="outline"
+        onPress={() => router.push('/create-event/preview')}
+        disabled={isSubmitting}
+        accessibilityRole="button"
+        accessibilityLabel="Preview event as attendee"
+        accessibilityHint="Opens a read-only preview of how this draft will appear to attendees before publishing"
+        style={styles.previewBtn}
+      />
+
       {/* ── Navigation ─────────────────────────────────────────────────── */}
       <View style={styles.navRow}>
         <Button
@@ -481,6 +494,7 @@ const styles = StyleSheet.create({
   },
   progressLabel: { fontSize: 12, color: Colors.primaryYellow, textAlign: 'center' },
 
+  previewBtn: { marginTop: 12 },
   navRow: { flexDirection: 'row', gap: 12, marginTop: 28 },
   backBtn: { flex: 1 },
   publishBtn: { flex: 2 },
