@@ -5,8 +5,11 @@ import {
   StyleSheet,
   ScrollView,
   Pressable,
+  BackHandler,
+  Alert,
 } from 'react-native';
 import { useRouter } from 'expo-router';
+import { useFocusEffect } from 'expo-router';
 import Colors from '@/constants/Colors';
 import Input from '@/components/ui/Input';
 import Button from '@/components/ui/Button';
@@ -90,6 +93,31 @@ export default function Step1BasicDetails() {
   const [localDate, setLocalDate] = React.useState(form.eventDate);
   const [localTime, setLocalTime] = React.useState(form.eventTime);
   const [errors, setErrors] = React.useState<Errors>({});
+
+  // Android system-back from step 1: inform the user the draft is kept, then
+  // exit the wizard. The draft state lives in useEventCreationForm (Zustand)
+  // and persists until the user explicitly resets it or submits.
+  useFocusEffect(
+    React.useCallback(() => {
+      const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+        Alert.alert(
+          'Leave event creation?',
+          'Your draft will be saved. You can continue from where you left off next time.',
+          [
+            { text: 'Stay', style: 'cancel' },
+            {
+              text: 'Leave',
+              style: 'destructive',
+              onPress: () => router.back(),
+            },
+          ],
+        );
+        // Return true to prevent the default back action — the Alert handles it.
+        return true;
+      });
+      return () => subscription.remove();
+    }, [router]),
+  );
 
   const handleNext = () => {
     const errs = validate(localTitle, localDescription, localCategory, localDate, localTime);
