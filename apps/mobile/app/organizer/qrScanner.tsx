@@ -25,8 +25,11 @@ import {
   ActivityIndicator,
   TextInput,
   Alert,
+  AppState,
+  type AppStateStatus,
 } from 'react-native';
 import { CameraView, useCameraPermissions } from 'expo-camera';
+import { useIsFocused } from '@react-navigation/native';
 import * as Haptics from 'expo-haptics';
 import Colors from '@/constants/Colors';
 import Button from '@/components/ui/Button';
@@ -123,6 +126,8 @@ function formatCameraError(state: CameraInitState): { title: string; message: st
 
 export default function QrScannerScreen() {
   const router = useRouter();
+  const isFocused = useIsFocused();
+  const [appState, setAppState] = useState<AppStateStatus>(AppState.currentState ?? 'active');
   const [permission, requestPermission] = useCameraPermissions();
   const [mode, setMode] = useState<CheckInMode>('checkin');
   const [state, setState] = useState<ScanState>('scanning');
@@ -136,10 +141,45 @@ export default function QrScannerScreen() {
   const [zoomRange, setZoomRange] = useState<{ min: number; max: number } | null>(null);
   const lockedRef = useRef(false);
 
-  // Camera initialization state
+  // Camera initialization & lifecycle state (#2027)
   const [cameraInitState, setCameraInitState] = useState<CameraInitState>('checking');
   const [cameraInitRetries, setCameraInitRetries] = useState(0);
+  const [cameraSessionId, setCameraSessionId] = useState(0);
+  const [hasResumedOnce, setHasResumedOnce] = useState(false);
   const cameraReadyRef = useRef(false);
+  const wasCameraActiveRef = useRef(false);
+
+  useEffect(() => {
+    const subscription = AppState.addEventListener('change', (nextState) => {
+      setAppState(nextState);
+    });
+    return () => {
+      subscription.remove();
+    };
+  }, []);
+
+  const isAppActive = appState === 'active';
+  const isCameraActive = Boolean(permission?.granted) && isFocused && isAppActive;
+
+  useEffect(() => {
+    const wasActive = wasCameraActiveRef.current;
+    wasCameraActiveRef.current = isCameraActive;
+
+    if (!isCameraActive) {
+      // Immediately release camera & disable torch when screen blurs or app backgrounds
+      cameraReadyRef.current = false;
+      setTorch(false);
+      if (wasActive) {
+        setHasResumedOnce(true);
+      }
+      return;
+    }
+
+    // Returning to a focused, foregrounded, authorized scanner: re-arm cleanly
+    cameraReadyRef.current = false;
+    setCameraInitState((prev) => (prev === 'permission_denied' ? prev : 'checking'));
+    setCameraSessionId((prev) => prev + 1);
+  }, [isCameraActive]);
 
   const handleCameraReady = useCallback(() => {
     // Expo Camera exposes zoom support via the camera's available zoom range.
@@ -334,15 +374,57 @@ export default function QrScannerScreen() {
     }
   }, [eventId, manualRef, manualBusy, mode, resolveScan]);
 
-  // Render camera error recovery UI
-  if (cameraInitState !== 'ready') {
+  // Permission still being checked
+  if (!permission) {
+    return (
+      <SafeAreaView style={styles.loadingContainer} testID="scanner-permission-loading">
+        <ActivityIndicator color={Colors.primaryText} size="large" accessible={false} />
+        <Text style={styles.loadingText}>Checking camera permission…</Text>
+      </SafeAreaView>
+    );
+  }
+
+  // Permission explicitly denied (useCameraPermissions returns granted: false)
+  if (!permission.granted) {
+    const errorInfo = formatCameraError('permission_denied');
+    return (
+      <SafeAreaView style={styles.errorContainer} testID="scanner-permission-denied">
+        <View style={styles.errorCard}>
+          <Text style={styles.errorTitle} accessibilityRole="header">{errorInfo.title}</Text>
+          <Text style={styles.errorMessage}>{errorInfo.message}</Text>
+          <Button
+            title="Grant Camera Access"
+            onPress={requestPermission}
+            accessibilityRole="button"
+            accessibilityLabel="Grant Camera Access"
+            accessibilityHint="Prompts for permission to access your camera for scanning ticket QR codes"
+          />
+          <Button
+            title="Go to Dashboard"
+            variant="outline"
+            onPress={goToDashboard}
+            accessibilityRole="button"
+            accessibilityLabel="Go to Organizer Dashboard"
+            accessibilityHint="Returns to the organizer dashboard without scanning"
+          />
+        </View>
+      </SafeAreaView>
+    );
+  }
+
+  // Render camera error recovery UI (hardware, permission, or resume failures)
+  const isCameraError =
+    cameraInitState === 'permission_denied' ||
+    cameraInitState === 'hardware_error' ||
+    cameraInitState === 'unknown_error';
+
+  if (isCameraError) {
     const errorInfo = formatCameraError(cameraInitState);
     const isPermissionError = cameraInitState === 'permission_denied';
 
     return (
-      <SafeAreaView style={styles.errorContainer}>
+      <SafeAreaView style={styles.errorContainer} testID="scanner-camera-error">
         <View style={styles.errorCard}>
-          <ActivityIndicator color={Colors.primaryText} size="large" accessible={false} style={styles.errorSpinner} />
           <Text style={styles.errorTitle} accessibilityRole="header">{errorInfo.title}</Text>
           <Text style={styles.errorMessage}>{errorInfo.message}</Text>
 
@@ -350,8 +432,6 @@ export default function QrScannerScreen() {
             <Button
               title="Open Settings"
               onPress={() => {
-                // On iOS, this opens app settings; on Android, it opens app info
-                // The user must manually toggle the permission
                 if (permission?.canAskAgain) {
                   requestPermission();
                 }
@@ -389,43 +469,9 @@ export default function QrScannerScreen() {
     );
   }
 
-  // Permission still being checked
-  if (!permission) {
-    return (
-      <SafeAreaView style={styles.loadingContainer}>
-        <ActivityIndicator color={Colors.primaryText} size="large" accessible={false} />
-        <Text style={styles.loadingText}>Checking camera permission…</Text>
-      </SafeAreaView>
-    );
-  }
-
-  // Permission explicitly denied (useCameraPermissions returns granted: false)
-  if (!permission.granted) {
-    const errorInfo = formatCameraError('permission_denied');
-    return (
-      <SafeAreaView style={styles.errorContainer}>
-        <View style={styles.errorCard}>
-          <Text style={styles.errorTitle} accessibilityRole="header">{errorInfo.title}</Text>
-          <Text style={styles.errorMessage}>{errorInfo.message}</Text>
-          <Button
-            title="Grant Camera Access"
-            onPress={requestPermission}
-            accessibilityRole="button"
-            accessibilityLabel="Grant Camera Access"
-            accessibilityHint="Prompts for permission to access your camera for scanning ticket QR codes"
-          />
-          <Button
-            title="Go to Dashboard"
-            variant="outline"
-            onPress={goToDashboard}
-            accessibilityRole="button"
-            accessibilityLabel="Go to Organizer Dashboard"
-            accessibilityHint="Returns to the organizer dashboard without scanning"
-          />
-        </View>
-      </SafeAreaView>
-    );
-  }
+  const pauseReason = !isAppActive
+    ? 'Camera paused while the app is in the background.'
+    : 'Camera paused while this scanner screen is inactive.';
 
   return (
     <View style={styles.container}>
@@ -456,19 +502,51 @@ export default function QrScannerScreen() {
         </Pressable>
       </View>
 
-      <CameraView
-        style={styles.camera}
-        facing="back"
-        enableTorch={torch}
-        zoom={zoomRange ? zoom : undefined}
-        onCameraReady={handleCameraReady}
-        onBarcodeScanned={state === 'scanning' ? handleBarcodeScanned : undefined}
-        barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
-        // Force remount on retry by using cameraInitRetries as key
-        key={`camera-${cameraInitRetries}`}
-        // Handle camera initialization errors
-        onError={handleCameraError}
-      />
+      {isCameraActive ? (
+        <View style={styles.cameraContainer}>
+          <CameraView
+            testID="scanner-camera-view"
+            style={styles.camera}
+            facing="back"
+            enableTorch={torch}
+            zoom={zoomRange ? zoom : undefined}
+            onCameraReady={handleCameraReady}
+            onBarcodeScanned={
+              cameraInitState === 'ready' && state === 'scanning'
+                ? handleBarcodeScanned
+                : undefined
+            }
+            barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
+            // Force a clean remount on retry or resume from background/blur
+            key={`camera-${cameraSessionId}-${cameraInitRetries}`}
+            onError={handleCameraError}
+          />
+          {cameraInitState === 'checking' ? (
+            <View
+              style={styles.cameraOverlay}
+              testID="scanner-camera-resuming"
+              accessibilityLiveRegion="polite"
+            >
+              <ActivityIndicator color={Colors.primaryText} size="large" accessible={false} />
+              <Text style={styles.overlayText}>
+                {hasResumedOnce ? 'Resuming camera…' : 'Starting camera…'}
+              </Text>
+            </View>
+          ) : null}
+        </View>
+      ) : (
+        <View
+          style={styles.pausedContainer}
+          testID="scanner-camera-paused"
+          accessibilityLiveRegion="polite"
+        >
+          <Text style={styles.pausedTitle}>Camera Paused</Text>
+          <Text style={styles.pausedMessage}>{pauseReason}</Text>
+          <Text style={styles.pausedHint}>
+            Return to this screen in the foreground to resume scanning.
+          </Text>
+        </View>
+      )}
 
       {zoomRange ? (
         <View style={styles.zoomRow}>
@@ -649,10 +727,57 @@ const styles = StyleSheet.create({
   modeButtonTextActive: {
     color: Colors.background,
   },
+  cameraContainer: {
+    flex: 1,
+    position: 'relative',
+    borderRadius: 12,
+    overflow: 'hidden',
+  },
   camera: {
     flex: 1,
     borderRadius: 12,
     overflow: 'hidden',
+  },
+  cameraOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: 'rgba(15, 15, 16, 0.85)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 20,
+  },
+  overlayText: {
+    marginTop: 12,
+    color: Colors.primaryText,
+    fontSize: 15,
+    fontWeight: '600',
+  },
+  pausedContainer: {
+    flex: 1,
+    borderRadius: 12,
+    backgroundColor: Colors.surface,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: Colors.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 24,
+  },
+  pausedTitle: {
+    fontSize: 18,
+    fontWeight: '700',
+    color: Colors.primaryText,
+    marginBottom: 8,
+  },
+  pausedMessage: {
+    fontSize: 14,
+    color: Colors.secondaryText,
+    textAlign: 'center',
+    marginBottom: 8,
+    lineHeight: 20,
+  },
+  pausedHint: {
+    fontSize: 12,
+    color: Colors.tertiaryText,
+    textAlign: 'center',
   },
   zoomRow: {
     flexDirection: 'row',
