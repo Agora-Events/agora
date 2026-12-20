@@ -281,6 +281,15 @@ function AppNavigation() {
           }}
         />
         <Stack.Screen
+          name="organizer/edit-event/[id]"
+          options={{
+            title: 'Edit Event',
+            headerStyle,
+            headerTintColor,
+            headerShadowVisible: false,
+          }}
+        />
+        <Stack.Screen
           name="organizer/qrScanner"
           options={{
             title: 'Gate Scanner',

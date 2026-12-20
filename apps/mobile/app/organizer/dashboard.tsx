@@ -11,6 +11,7 @@ import {
   Share,
   Alert,
 } from 'react-native';
+import { useRouter } from 'expo-router';
 import Colors from '@/constants/Colors';
 import Button from '@/components/ui/Button';
 import Input from '@/components/ui/Input';
@@ -61,6 +62,7 @@ function getTimestamp(value: unknown): number | null {
 }
 
 export default function OrganizerDashboard() {
+  const router = useRouter();
   const { user } = useAuth();
   const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
   // Event switcher (#1929): only events returned for the organizer's own
@@ -470,9 +472,23 @@ export default function OrganizerDashboard() {
           ) : (
             <>
               {selectedEvent && (
-                <Text style={styles.selectedEventTitle} accessibilityRole="header">
-                  {selectedEvent.title}
-                </Text>
+                <>
+                  <Text style={styles.selectedEventTitle} accessibilityRole="header">
+                    {selectedEvent.title}
+                  </Text>
+                  <Button
+                    testID="organizer-edit-event-button"
+                    title="Edit Event Details"
+                    variant="outline"
+                    onPress={() =>
+                      router.push({
+                        pathname: '/organizer/edit-event/[id]',
+                        params: { id: selectedEvent.id },
+                      })
+                    }
+                    style={styles.actionButton}
+                  />
+                </>
               )}
               {organizerEvents.length > 1 && (
                 <ScrollView horizontal showsHorizontalScrollIndicator={false}>

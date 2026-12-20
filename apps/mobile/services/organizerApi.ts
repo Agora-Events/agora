@@ -76,6 +76,62 @@ export interface OrganizerEventSummary {
   start_time?: string;
 }
 
+/** Editable published event details (#2029). */
+export interface EditableEventDetails {
+  id: string;
+  title: string;
+  description: string;
+  location: string;
+  start_time: string;
+  end_time: string | null;
+  category: string;
+  organizer_wallet: string | null;
+  authorized_staff_wallets: string[];
+}
+
+export interface EventEditPatch {
+  title: string;
+  description: string;
+  location: string;
+  start_time: string;
+  end_time: string | null;
+  category: string;
+}
+
+/**
+ * Returns true only when `walletAddress` matches the event's owning organizer
+ * or an explicitly authorized staff member.
+ */
+export function canEditEvent(
+  event: Pick<EditableEventDetails, 'organizer_wallet' | 'authorized_staff_wallets'>,
+  walletAddress: string | null | undefined
+): boolean {
+  const normalized = walletAddress?.trim().toUpperCase();
+  if (!normalized) return false;
+  if (event.organizer_wallet && event.organizer_wallet.trim().toUpperCase() === normalized) {
+    return true;
+  }
+  return event.authorized_staff_wallets.some((w) => w.trim().toUpperCase() === normalized);
+}
+
+/**
+ * Returns human-readable labels for every field that changed between two
+ * versions of an event's editable details.
+ */
+export function computeChangedEventFields(
+  before: EventEditPatch,
+  after: EventEditPatch
+): string[] {
+  const changed: string[] = [];
+  if (before.title.trim() !== after.title.trim()) changed.push('Title');
+  if (before.description.trim() !== after.description.trim()) changed.push('Description');
+  if (before.location.trim() !== after.location.trim()) changed.push('Venue / Location');
+  if (before.start_time !== after.start_time) changed.push('Start Date & Time');
+  if ((before.end_time ?? '') !== (after.end_time ?? '')) changed.push('End Date & Time');
+  if (before.category.trim() !== after.category.trim()) changed.push('Category');
+  return changed;
+}
+
 export interface DelegationQRCode {
   code: string;
   event_id: string;
@@ -375,6 +431,107 @@ class OrganizerApiService {
     }
 
     return response.json();
+  }
+
+  /**
+   * Loads published event details for editing (#2029), including owner and
+   * authorized staff metadata when returned by the backend.
+   */
+  async getEditableEvent(eventId: string): Promise<EditableEventDetails> {
+    const headers = await this.getAuthHeaders();
+    const response = await fetch(apiUrl(`/events/${encodeURIComponent(eventId)}`), {
+      method: 'GET',
+      headers,
+    });
+
+    if (response.status === 404) {
+      throw new Error('Event not found.');
+    }
+    if (!response.ok) {
+      throw new Error(`Failed to load event details (${response.status}).`);
+    }
+
+    const json = await response.json();
+    const raw = json?.data ?? json;
+
+    const organizerWallet =
+      raw?.organizer_wallet ??
+      raw?.organizerWallet ??
+      raw?.organizer?.wallet_address ??
+      raw?.organizer?.walletAddress ??
+      null;
+
+    const rawStaff =
+      raw?.authorized_staff_wallets ??
+      raw?.authorizedStaffWallets ??
+      raw?.staff_wallets ??
+      [];
+    const authorizedStaffWallets = Array.isArray(rawStaff)
+      ? rawStaff.filter((s: unknown): s is string => typeof s === 'string' && s.trim().length > 0)
+      : [];
+
+    return {
+      id: String(raw?.id ?? eventId),
+      title: String(raw?.title ?? ''),
+      description: String(raw?.description ?? ''),
+      location: String(raw?.location ?? ''),
+      start_time: String(raw?.start_time ?? ''),
+      end_time: raw?.end_time ? String(raw.end_time) : null,
+      category: String(raw?.category ?? ''),
+      organizer_wallet: typeof organizerWallet === 'string' ? organizerWallet : null,
+      authorized_staff_wallets: authorizedStaffWallets,
+    };
+  }
+
+  /**
+   * Updates published event details via `PATCH /api/v1/events/:id` (#2029).
+   */
+  async updateEventDetails(
+    eventId: string,
+    patch: EventEditPatch
+  ): Promise<EditableEventDetails> {
+    const headers = await this.getAuthHeaders();
+    const response = await fetch(apiUrl(`/events/${encodeURIComponent(eventId)}`), {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify(patch),
+    });
+
+    let json: any = null;
+    try {
+      json = await response.json();
+    } catch {
+      json = null;
+    }
+
+    if (response.status === 401 || response.status === 403) {
+      throw new Error(
+        json?.message || json?.error || 'You are not authorized to edit this event.'
+      );
+    }
+    if (response.status === 404) {
+      throw new NotImplementedError('Event editing is not enabled on this server yet.');
+    }
+    if (!response.ok) {
+      throw new Error(
+        json?.message || json?.error || `Failed to save event changes (${response.status}).`
+      );
+    }
+
+    const raw = json?.data ?? json;
+    return {
+      id: String(raw?.id ?? eventId),
+      title: String(raw?.title ?? patch.title),
+      description: String(raw?.description ?? patch.description),
+      location: String(raw?.location ?? patch.location),
+      start_time: String(raw?.start_time ?? patch.start_time),
+      end_time: raw?.end_time !== undefined ? (raw.end_time ? String(raw.end_time) : null) : patch.end_time,
+      category: String(raw?.category ?? patch.category),
+      organizer_wallet: raw?.organizer_wallet ?? raw?.organizer?.wallet_address ?? null,
+      authorized_staff_wallets: Array.isArray(raw?.authorized_staff_wallets)
+        ? raw.authorized_staff_wallets
+        : [],
+    };
   }
 }
 
