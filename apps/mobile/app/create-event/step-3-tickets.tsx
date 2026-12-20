@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useCallback } from 'react';
 import {
   View,
   Text,
@@ -12,6 +12,7 @@ import Colors from '@/constants/Colors';
 import Input from '@/components/ui/Input';
 import Button from '@/components/ui/Button';
 import { useEventCreationForm, TicketTier } from '@/hooks/useEventCreationForm';
+import { getWizardStepRoute, useWizardBackHandler } from '@/hooks/useWizardBackHandler';
 import { ProgressBar } from './step-1-basics';
 
 // ─── Validation ───────────────────────────────────────────────────────────────
@@ -128,10 +129,14 @@ export default function Step3Tickets() {
     router.push('/create-event/step-4-review');
   };
 
-  const handleBack = () => {
+  const handleBack = useCallback(() => {
     form.setTiers(tiers);
-    router.back();
-  };
+    form.goToStep(2);
+    router.replace(getWizardStepRoute(2));
+    return true;
+  }, [form, router, tiers]);
+
+  useWizardBackHandler(handleBack);
 
   return (
     <ScrollView

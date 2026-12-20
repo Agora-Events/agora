@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useCallback } from 'react';
 import {
   View,
   Text,
@@ -14,6 +14,7 @@ import Colors from '@/constants/Colors';
 import Button from '@/components/ui/Button';
 import { useEventCreationForm } from '@/hooks/useEventCreationForm';
 import { useAuth } from '@/hooks/useAuth';
+import { getWizardStepRoute, useWizardBackHandler } from '@/hooks/useWizardBackHandler';
 import { ProgressBar } from './step-1-basics';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
@@ -274,9 +275,18 @@ export default function Step4Review() {
     }
   };
 
-  const handleBack = () => router.back();
-
   const isSubmitting = ['uploading', 'creating', 'signing'].includes(status);
+
+  const handleBack = useCallback(() => {
+    if (isSubmitting) {
+      return true;
+    }
+    form.goToStep(3);
+    router.replace(getWizardStepRoute(3));
+    return true;
+  }, [form, isSubmitting, router]);
+
+  useWizardBackHandler(handleBack);
 
   // ── Render ────────────────────────────────────────────────────────────────
 

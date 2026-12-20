@@ -1,16 +1,18 @@
-import React from 'react';
+import React, { useCallback } from 'react';
 import {
   View,
   Text,
   StyleSheet,
   ScrollView,
   Pressable,
+  Alert,
 } from 'react-native';
 import { useRouter } from 'expo-router';
 import Colors from '@/constants/Colors';
 import Input from '@/components/ui/Input';
 import Button from '@/components/ui/Button';
 import { useEventCreationForm } from '@/hooks/useEventCreationForm';
+import { useWizardBackHandler } from '@/hooks/useWizardBackHandler';
 
 const CATEGORIES = [
   'Technology',
@@ -90,6 +92,49 @@ export default function Step1BasicDetails() {
   const [localDate, setLocalDate] = React.useState(form.eventDate);
   const [localTime, setLocalTime] = React.useState(form.eventTime);
   const [errors, setErrors] = React.useState<Errors>({});
+
+  const exitWizard = useCallback(() => {
+    if (router.canGoBack()) {
+      router.back();
+    } else {
+      router.replace('/(tabs)/discover');
+    }
+  }, [router]);
+
+  const handleSystemBack = useCallback(() => {
+    Alert.alert(
+      'Leave Event Creation?',
+      'Your event draft will be retained so you can resume where you left off when you return.',
+      [
+        { text: 'Keep Editing', style: 'cancel' },
+        {
+          text: 'Discard Draft',
+          style: 'destructive',
+          onPress: () => {
+            form.resetForm();
+            exitWizard();
+          },
+        },
+        {
+          text: 'Leave & Keep Draft',
+          onPress: () => {
+            form.setStep1({
+              title: localTitle.trim(),
+              description: localDescription.trim(),
+              category: localCategory,
+              eventDate: localDate,
+              eventTime: localTime,
+            });
+            form.goToStep(1);
+            exitWizard();
+          },
+        },
+      ]
+    );
+    return true;
+  }, [exitWizard, form, localCategory, localDate, localDescription, localTime, localTitle]);
+
+  useWizardBackHandler(handleSystemBack);
 
   const handleNext = () => {
     const errs = validate(localTitle, localDescription, localCategory, localDate, localTime);

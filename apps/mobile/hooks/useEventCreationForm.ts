@@ -1,4 +1,7 @@
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { create } from 'zustand';
+
+export const EVENT_DRAFT_STORAGE_KEY = 'agora.event.creation.draft';
 
 // ─── Ticket Tier ─────────────────────────────────────────────────────────────
 
@@ -36,6 +39,9 @@ export interface EventFormState {
 
   // Wizard navigation
   currentStep: number; // 1-4
+
+  // Whether AsyncStorage draft state has been loaded
+  hydrated: boolean;
 }
 
 // ─── Actions ──────────────────────────────────────────────────────────────────
@@ -50,6 +56,7 @@ interface EventFormActions {
   setCoverImageUri(uri: string | null): void;
   setCoverImageUrl(url: string | null): void;
   goToStep(step: number): void;
+  hydrateDraft(): Promise<void>;
   resetForm(): void;
 }
 
@@ -78,33 +85,190 @@ const initialState: EventFormState = {
   coverImageUri: null,
   coverImageUrl: null,
   currentStep: 1,
+  hydrated: false,
 };
+
+type PersistedDraft = Omit<EventFormState, 'hydrated'>;
+
+function extractPersistedDraft(state: EventFormState): PersistedDraft {
+  return {
+    title: state.title,
+    description: state.description,
+    category: state.category,
+    eventDate: state.eventDate,
+    eventTime: state.eventTime,
+    locationType: state.locationType,
+    venueName: state.venueName,
+    venueAddress: state.venueAddress,
+    virtualLink: state.virtualLink,
+    tiers: state.tiers,
+    coverImageUri: state.coverImageUri,
+    coverImageUrl: state.coverImageUrl,
+    currentStep: state.currentStep,
+  };
+}
+
+function saveDraftToStorage(state: EventFormState): void {
+  AsyncStorage.setItem(EVENT_DRAFT_STORAGE_KEY, JSON.stringify(extractPersistedDraft(state))).catch(
+    () => {}
+  );
+}
+
+export function hasDraftContent(
+  state: Pick<
+    EventFormState,
+    | 'title'
+    | 'description'
+    | 'category'
+    | 'eventDate'
+    | 'eventTime'
+    | 'venueName'
+    | 'venueAddress'
+    | 'virtualLink'
+    | 'tiers'
+    | 'coverImageUri'
+  >
+): boolean {
+  if (
+    state.title.trim() ||
+    state.description.trim() ||
+    state.category.trim() ||
+    state.eventDate.trim() ||
+    state.eventTime.trim() ||
+    state.venueName.trim() ||
+    state.venueAddress.trim() ||
+    state.virtualLink.trim() ||
+    state.coverImageUri
+  ) {
+    return true;
+  }
+  return state.tiers.some(
+    (t) =>
+      t.name.trim() ||
+      t.priceUsdc.trim() ||
+      t.quantity.trim() ||
+      t.saleStart.trim() ||
+      t.saleEnd.trim()
+  );
+}
 
 // ─── Store ────────────────────────────────────────────────────────────────────
 
-export const useEventCreationForm = create<EventFormState & EventFormActions>((set) => ({
+export const useEventCreationForm = create<EventFormState & EventFormActions>((set, get) => ({
   ...initialState,
 
-  setStep1: (fields) => set((s) => ({ ...s, ...fields })),
-  setStep2: (fields) => set((s) => ({ ...s, ...fields })),
+  setStep1: (fields) =>
+    set((s) => {
+      const next = { ...s, ...fields, hydrated: true };
+      saveDraftToStorage(next);
+      return next;
+    }),
+  setStep2: (fields) =>
+    set((s) => {
+      const next = { ...s, ...fields, hydrated: true };
+      saveDraftToStorage(next);
+      return next;
+    }),
 
-  setTiers: (tiers) => set({ tiers }),
+  setTiers: (tiers) =>
+    set((s) => {
+      const next = { ...s, tiers, hydrated: true };
+      saveDraftToStorage(next);
+      return next;
+    }),
 
   addTier: () =>
-    set((s) => ({ tiers: [...s.tiers, defaultTier()] })),
+    set((s) => {
+      const next = { ...s, tiers: [...s.tiers, defaultTier()], hydrated: true };
+      saveDraftToStorage(next);
+      return next;
+    }),
 
   removeTier: (id) =>
-    set((s) => ({ tiers: s.tiers.filter((t) => t.id !== id) })),
+    set((s) => {
+      const next = { ...s, tiers: s.tiers.filter((t) => t.id !== id), hydrated: true };
+      saveDraftToStorage(next);
+      return next;
+    }),
 
   updateTier: (id, patch) =>
-    set((s) => ({
-      tiers: s.tiers.map((t) => (t.id === id ? { ...t, ...patch } : t)),
-    })),
+    set((s) => {
+      const next = {
+        ...s,
+        tiers: s.tiers.map((t) => (t.id === id ? { ...t, ...patch } : t)),
+        hydrated: true,
+      };
+      saveDraftToStorage(next);
+      return next;
+    }),
 
-  setCoverImageUri: (uri) => set({ coverImageUri: uri }),
-  setCoverImageUrl: (url) => set({ coverImageUrl: url }),
+  setCoverImageUri: (uri) =>
+    set((s) => {
+      const next = { ...s, coverImageUri: uri, hydrated: true };
+      saveDraftToStorage(next);
+      return next;
+    }),
+  setCoverImageUrl: (url) =>
+    set((s) => {
+      const next = { ...s, coverImageUrl: url, hydrated: true };
+      saveDraftToStorage(next);
+      return next;
+    }),
 
-  goToStep: (step) => set({ currentStep: step }),
+  goToStep: (step) => {
+    const clamped = Math.min(4, Math.max(1, Math.trunc(step)));
+    set((s) => {
+      const next = { ...s, currentStep: clamped, hydrated: true };
+      saveDraftToStorage(next);
+      return next;
+    });
+  },
 
-  resetForm: () => set({ ...initialState, tiers: [defaultTier()] }),
+  hydrateDraft: async () => {
+    if (get().hydrated) return;
+    try {
+      const raw = await AsyncStorage.getItem(EVENT_DRAFT_STORAGE_KEY);
+      if (!raw) {
+        set({ hydrated: true });
+        return;
+      }
+      const parsed = JSON.parse(raw) as Partial<PersistedDraft>;
+      const step =
+        typeof parsed.currentStep === 'number' &&
+        parsed.currentStep >= 1 &&
+        parsed.currentStep <= 4
+          ? Math.trunc(parsed.currentStep)
+          : 1;
+      set((s) => ({
+        ...s,
+        title: typeof parsed.title === 'string' ? parsed.title : s.title,
+        description: typeof parsed.description === 'string' ? parsed.description : s.description,
+        category: typeof parsed.category === 'string' ? parsed.category : s.category,
+        eventDate: typeof parsed.eventDate === 'string' ? parsed.eventDate : s.eventDate,
+        eventTime: typeof parsed.eventTime === 'string' ? parsed.eventTime : s.eventTime,
+        locationType:
+          parsed.locationType === 'physical' || parsed.locationType === 'virtual'
+            ? parsed.locationType
+            : s.locationType,
+        venueName: typeof parsed.venueName === 'string' ? parsed.venueName : s.venueName,
+        venueAddress: typeof parsed.venueAddress === 'string' ? parsed.venueAddress : s.venueAddress,
+        virtualLink: typeof parsed.virtualLink === 'string' ? parsed.virtualLink : s.virtualLink,
+        tiers:
+          Array.isArray(parsed.tiers) && parsed.tiers.length > 0 ? parsed.tiers : s.tiers,
+        coverImageUri:
+          typeof parsed.coverImageUri === 'string' ? parsed.coverImageUri : null,
+        coverImageUrl:
+          typeof parsed.coverImageUrl === 'string' ? parsed.coverImageUrl : null,
+        currentStep: step,
+        hydrated: true,
+      }));
+    } catch {
+      set({ hydrated: true });
+    }
+  },
+
+  resetForm: () => {
+    AsyncStorage.removeItem(EVENT_DRAFT_STORAGE_KEY).catch(() => {});
+    set({ ...initialState, tiers: [defaultTier()], hydrated: true });
+  },
 }));

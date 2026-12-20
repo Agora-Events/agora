@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useCallback } from 'react';
 import {
   View,
   Text,
@@ -11,6 +11,7 @@ import Colors from '@/constants/Colors';
 import Input from '@/components/ui/Input';
 import Button from '@/components/ui/Button';
 import { useEventCreationForm } from '@/hooks/useEventCreationForm';
+import { getWizardStepRoute, useWizardBackHandler } from '@/hooks/useWizardBackHandler';
 import { ProgressBar } from './step-1-basics';
 
 // ─── Validation ───────────────────────────────────────────────────────────────
@@ -79,10 +80,14 @@ export default function Step2Location() {
     router.push('/create-event/step-3-tickets');
   };
 
-  const handleBack = () => {
+  const handleBack = useCallback(() => {
     form.setStep2({ locationType, venueName, venueAddress, virtualLink });
-    router.back();
-  };
+    form.goToStep(1);
+    router.replace(getWizardStepRoute(1));
+    return true;
+  }, [form, locationType, router, venueAddress, venueName, virtualLink]);
+
+  useWizardBackHandler(handleBack);
 
   return (
     <ScrollView
