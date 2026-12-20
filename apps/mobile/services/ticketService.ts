@@ -7,6 +7,8 @@ export interface AttendeeTicket {
   eventId?: string;
   eventTitle: string;
   date: string;
+  /** Ticket tier name from the purchase record (e.g. "General Admission", "VIP"). */
+  tierName: string;
   seat: string;
   txHash: string;
   status?: string;
@@ -61,6 +63,7 @@ export const FALLBACK_TICKETS: AttendeeTicket[] = [
     id: 'T-1004',
     eventTitle: 'Stellar Meridian 2026',
     date: 'Oct 15, 2026',
+    tierName: 'General Admission',
     seat: 'General Admission',
     txHash: '0x3f...b82d',
     status: 'valid',
@@ -119,6 +122,7 @@ export async function fetchAttendeeTickets(): Promise<AttendeeTicket[]> {
               year: 'numeric',
             })
           : t.date || 'TBD',
+        tierName: t.ticket_tier_name || t.tier_name || 'General Admission',
         seat: t.ticket_tier_name || t.seat || 'General Admission',
         txHash: t.transaction_hash || t.txHash || '0x...stellar',
         status: t.status || 'valid',
