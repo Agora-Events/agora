@@ -22,7 +22,7 @@
  */
 
 import React, { useState, useEffect, useRef } from 'react';
-import { View, Text, StyleSheet, ActivityIndicator } from 'react-native';
+import { View, Text, StyleSheet, ActivityIndicator, TouchableOpacity } from 'react-native';
 import QRCode from 'react-native-qrcode-svg';
 import { generateRotatingPayload, PAYLOAD_WINDOW_S } from '../../lib/crypto';
 import Colors from '@/constants/Colors';
@@ -65,7 +65,11 @@ export default function DynamicQrView({
       setError(null);
       onPayloadChange?.(next);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to generate payload.');
+      // Clear any stale payload so an old QR is never presented as scannable
+      setPayload(null);
+      setError(err instanceof Error ? err.message : 'Failed to generate QR code.');
+      // Stop rotating until the user retries
+      if (intervalRef.current) clearInterval(intervalRef.current);
     }
   };
 
@@ -78,10 +82,31 @@ export default function DynamicQrView({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- secretKey is a Uint8Array ref; deps intentionally include only stable values
   }, [ticketId, secretKey]);
 
+  const handleRetry = () => {
+    setError(null);
+    regenerate();
+    // Restart rotation if regenerate succeeded
+    if (!error) {
+      intervalRef.current = setInterval(regenerate, REFRESH_INTERVAL_MS);
+    }
+  };
+
   if (error) {
     return (
-      <View style={styles.container} accessibilityRole="alert">
-        <Text style={styles.errorText}>{error}</Text>
+      <View style={styles.errorContainer} accessibilityRole="alert">
+        <Text style={styles.errorHeading}>QR Code Unavailable</Text>
+        <Text style={styles.errorBody}>
+          Your ticket QR could not be generated and is not currently scannable.
+          Try tapping Retry, or reconnect to the internet and try again. If the problem persists, contact support at the venue.
+        </Text>
+        <TouchableOpacity
+          style={styles.retryButton}
+          onPress={handleRetry}
+          accessibilityRole="button"
+          accessibilityLabel="Retry QR generation"
+        >
+          <Text style={styles.retryButtonText}>Retry</Text>
+        </TouchableOpacity>
       </View>
     );
   }
@@ -140,9 +165,37 @@ const styles = StyleSheet.create({
     marginTop: 4,
     opacity: 0.6,
   },
-  errorText: {
+  errorContainer: {
+    padding: 20,
+    borderWidth: 1,
+    borderColor: '#FF3B3055',
+    borderRadius: 12,
+    backgroundColor: '#FF3B3011',
+    alignItems: 'center',
+  },
+  errorHeading: {
     color: '#FF3B30',
-    fontSize: 13,
+    fontSize: 15,
+    fontWeight: '700',
+    marginBottom: 8,
     textAlign: 'center',
+  },
+  errorBody: {
+    color: Colors.secondaryText,
+    fontSize: 13,
+    lineHeight: 20,
+    textAlign: 'center',
+    marginBottom: 16,
+  },
+  retryButton: {
+    backgroundColor: Colors.primaryYellow,
+    paddingHorizontal: 24,
+    paddingVertical: 10,
+    borderRadius: 8,
+  },
+  retryButtonText: {
+    color: '#000000',
+    fontSize: 14,
+    fontWeight: '700',
   },
 });
