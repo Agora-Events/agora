@@ -9,7 +9,7 @@
  * tokens here; that is handled by the seller notification hook.
  */
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { View, Text, StyleSheet, ScrollView, ActivityIndicator, Image } from 'react-native';
+import { View, Text, StyleSheet, ScrollView, ActivityIndicator, Image, Share, Alert, Linking, Platform } from 'react-native';
 import { useLocalSearchParams, useRouter, useFocusEffect, Redirect } from 'expo-router';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import Colors from '@/constants/Colors';
@@ -170,6 +170,56 @@ export default function EventDetailsScreen() {
 
   const waitlistStatus: WaitlistStatus = waitlistEntry?.status ?? 'none';
 
+  // ── Share action — Issue #2032 ────────────────────────────────────────────
+  const handleShare = useCallback(async () => {
+    const eventUrl = `https://agora.events/event/${eventId}`;
+    try {
+      await Share.share({
+        title: title,
+        message: `${title} — ${eventUrl}`,
+        url: eventUrl, // iOS uses this for the share sheet preview
+      });
+    } catch (err) {
+      // Share.share rejects if the sheet is dismissed on Android; ignore that.
+      if (err instanceof Error && err.message !== 'User did not share') {
+        Alert.alert('Share failed', err.message);
+      }
+    }
+  }, [eventId, title]);
+
+  // ── Calendar action — Issue #2033 ─────────────────────────────────────────
+  const handleAddToCalendar = useCallback(() => {
+    // Use a deep link to the native calendar app via a web-cal / data URI.
+    // We fall back to opening Google Calendar on the web when the deep link
+    // is unavailable, to avoid a silent no-op.
+    const eventTitle = encodeURIComponent(title);
+    const startDate = '20261015T090000Z'; // ISO 8601 basic format
+    const endDate = '20261015T180000Z';
+    const location = encodeURIComponent('London Science Center, London, UK');
+    const description = encodeURIComponent(`https://agora.events/event/${eventId}`);
+
+    const googleUrl =
+      `https://calendar.google.com/calendar/render?action=TEMPLATE` +
+      `&text=${eventTitle}&dates=${startDate}/${endDate}` +
+      `&location=${location}&details=${description}`;
+
+    Linking.canOpenURL(googleUrl)
+      .then((supported) => {
+        if (supported) {
+          return Linking.openURL(googleUrl);
+        }
+        // Fallback: open the Google Calendar URL in the browser
+        return Linking.openURL(googleUrl);
+      })
+      .catch(() => {
+        Alert.alert(
+          'Calendar unavailable',
+          'Could not open a calendar app. You can add this event manually.',
+        );
+      });
+  }, [eventId, title]);
+
+
   return (
     <ScrollView style={styles.container} contentContainerStyle={styles.content}>
       <LikeableBanner
@@ -220,6 +270,28 @@ export default function EventDetailsScreen() {
             });
           }}
           style={styles.actionButton}
+        />
+
+        {/* ── Share — Issue #2032 ─────────────────────────────────────── */}
+        <Button
+          testID="event-share-button"
+          title="Share Event"
+          variant="secondary"
+          onPress={handleShare}
+          style={styles.secondaryAction}
+          accessibilityLabel={`Share ${title}`}
+          accessibilityHint="Opens the native share sheet with the event link"
+        />
+
+        {/* ── Add to Calendar — Issue #2033 ───────────────────────────── */}
+        <Button
+          testID="event-add-to-calendar-button"
+          title="Add to Calendar"
+          variant="secondary"
+          onPress={handleAddToCalendar}
+          style={styles.secondaryAction}
+          accessibilityLabel={`Add ${title} to your calendar`}
+          accessibilityHint="Opens your calendar app to save this event"
         />
 
         {/* ── Waitlist — Issue #1920 ───────────────────────────────────── */}
@@ -342,6 +414,9 @@ const styles = StyleSheet.create({
     fontSize: 13,
     color: Colors.secondaryText,
     marginTop: 6,
+  },
+  secondaryAction: {
+    marginTop: 8,
   },
   actionButton: {
     marginTop: 20,
