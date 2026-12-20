@@ -7,10 +7,20 @@ export interface AttendeeTicket {
   eventId?: string;
   eventTitle: string;
   date: string;
-  seat: string;
+  seat?: string;
+  tierName?: string;
+  admissionNotes?: string;
+  entryGate?: string;
+  admissionWindow?: string;
   txHash: string;
   status?: string;
   quantity?: number;
+}
+
+function cleanOptionalText(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
 }
 
 export interface AttendeeTicketEventGroup {
@@ -108,22 +118,49 @@ export async function fetchAttendeeTickets(): Promise<AttendeeTicket[]> {
     const rawTickets = body?.data?.upcoming || body?.data || body?.tickets || [];
 
     if (Array.isArray(rawTickets) && rawTickets.length > 0) {
-      const tickets: AttendeeTicket[] = rawTickets.map((t: any, index: number) => ({
-        id: t.id || t.stellar_id || `ticket-${index + 1}`,
-        eventId: t.event_id || t.eventId,
-        eventTitle: t.event_title || t.eventTitle || 'Untitled Event',
-        date: t.event_start_time
-          ? new Date(t.event_start_time).toLocaleDateString('en-US', {
-              month: 'short',
-              day: 'numeric',
-              year: 'numeric',
-            })
-          : t.date || 'TBD',
-        seat: t.ticket_tier_name || t.seat || 'General Admission',
-        txHash: t.transaction_hash || t.txHash || '0x...stellar',
-        status: t.status || 'valid',
-        quantity: Number.isInteger(t.quantity) && t.quantity > 0 ? t.quantity : 1,
-      }));
+      const tickets: AttendeeTicket[] = rawTickets.map((t: any, index: number) => {
+        const tierName = cleanOptionalText(
+          t.ticket_tier_name ?? t.tier_name ?? t.ticketTierName ?? t.tierName
+        );
+        const seat = cleanOptionalText(
+          t.seat ?? t.section_seat ?? t.sectionSeat ?? t.section
+        );
+        const admissionNotes = cleanOptionalText(
+          t.admission_notes ??
+            t.admissionNotes ??
+            t.entry_notes ??
+            t.entryNotes ??
+            t.gate_instructions ??
+            t.gateInstructions
+        );
+        const entryGate = cleanOptionalText(
+          t.entry_gate ?? t.entryGate ?? t.gate ?? t.entrance
+        );
+        const admissionWindow = cleanOptionalText(
+          t.admission_window ?? t.admissionWindow ?? t.doors_open ?? t.doorsOpen
+        );
+
+        return {
+          id: t.id || t.stellar_id || `ticket-${index + 1}`,
+          eventId: t.event_id || t.eventId,
+          eventTitle: t.event_title || t.eventTitle || 'Untitled Event',
+          date: t.event_start_time
+            ? new Date(t.event_start_time).toLocaleDateString('en-US', {
+                month: 'short',
+                day: 'numeric',
+                year: 'numeric',
+              })
+            : t.date || 'TBD',
+          ...(tierName ? { tierName } : {}),
+          ...(seat ? { seat } : {}),
+          ...(admissionNotes ? { admissionNotes } : {}),
+          ...(entryGate ? { entryGate } : {}),
+          ...(admissionWindow ? { admissionWindow } : {}),
+          txHash: t.transaction_hash || t.txHash || '0x...stellar',
+          status: t.status || 'valid',
+          quantity: Number.isInteger(t.quantity) && t.quantity > 0 ? t.quantity : 1,
+        };
+      });
 
       await AsyncStorage.setItem(TICKETS_STORAGE_KEY, JSON.stringify(tickets));
       return tickets;

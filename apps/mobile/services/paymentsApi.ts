@@ -22,6 +22,16 @@ export interface TicketDetails {
   eventTitle: string | null;
   ticketTierName: string | null;
   eventStartTime: string | null;
+  seat?: string | null;
+  admissionNotes?: string | null;
+  entryGate?: string | null;
+  admissionWindow?: string | null;
+}
+
+function cleanOptionalField(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 export class TicketLookupError extends Error {
@@ -139,13 +149,37 @@ export async function getTicket(id: string): Promise<TicketDetails> {
       throw new TicketLookupError('Ticket not found in your account.', 404);
     }
 
+    const seat = cleanOptionalField(
+      ticket.seat ?? ticket.section_seat ?? ticket.sectionSeat ?? ticket.section
+    );
+    const admissionNotes = cleanOptionalField(
+      ticket.admission_notes ??
+        ticket.admissionNotes ??
+        ticket.entry_notes ??
+        ticket.entryNotes ??
+        ticket.gate_instructions ??
+        ticket.gateInstructions
+    );
+    const entryGate = cleanOptionalField(
+      ticket.entry_gate ?? ticket.entryGate ?? ticket.gate ?? ticket.entrance
+    );
+    const admissionWindow = cleanOptionalField(
+      ticket.admission_window ?? ticket.admissionWindow ?? ticket.doors_open ?? ticket.doorsOpen
+    );
+
     return {
       id: ticket.id,
       paymentId: ticket.stellar_id ?? ticket.id,
       status: ticket.status,
       eventTitle: ticket.event_title ?? null,
-      ticketTierName: ticket.ticket_tier_name ?? null,
+      ticketTierName: cleanOptionalField(
+        ticket.ticket_tier_name ?? ticket.tier_name ?? ticket.ticketTierName
+      ),
       eventStartTime: ticket.event_start_time ?? null,
+      ...(seat ? { seat } : {}),
+      ...(admissionNotes ? { admissionNotes } : {}),
+      ...(entryGate ? { entryGate } : {}),
+      ...(admissionWindow ? { admissionWindow } : {}),
     };
   } catch (error) {
     if (error instanceof TicketLookupError) throw error;

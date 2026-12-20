@@ -412,15 +412,49 @@ export default function TicketDetailsScreen() {
           {ticket.eventTitle ?? 'Event details unavailable'}
         </Text>
         <View style={styles.detailsRow}>
-          <View>
+          <View style={styles.detailItem}>
             <Text style={styles.label}>Date</Text>
             <Text style={styles.value}>{formatTicketDate(ticket.eventStartTime)}</Text>
           </View>
-          <View>
-            <Text style={styles.label}>Section/Seat</Text>
-            <Text style={styles.value}>{ticket.ticketTierName ?? 'Ticket tier unavailable'}</Text>
-          </View>
+          {ticket.ticketTierName ? (
+            <View style={styles.detailItem} testID="ticket-detail-tier">
+              <Text style={styles.label}>Ticket Tier</Text>
+              <Text style={styles.value}>{ticket.ticketTierName}</Text>
+            </View>
+          ) : null}
+          {ticket.seat ? (
+            <View style={styles.detailItem} testID="ticket-detail-seat">
+              <Text style={styles.label}>Section/Seat</Text>
+              <Text style={styles.value}>{ticket.seat}</Text>
+            </View>
+          ) : null}
         </View>
+        {(ticket.entryGate || ticket.admissionWindow || ticket.admissionNotes) ? (
+          <View
+            style={styles.admissionBox}
+            testID="ticket-detail-admission"
+            accessible={true}
+            accessibilityLabel={[
+              'Admission details',
+              ticket.entryGate ? `Gate ${ticket.entryGate}` : null,
+              ticket.admissionWindow ? `Entry ${ticket.admissionWindow}` : null,
+              ticket.admissionNotes ? ticket.admissionNotes : null,
+            ]
+              .filter(Boolean)
+              .join(', ')}
+          >
+            <Text style={styles.label}>Admission Details</Text>
+            {ticket.entryGate ? (
+              <Text style={styles.admissionLine}>Gate: {ticket.entryGate}</Text>
+            ) : null}
+            {ticket.admissionWindow ? (
+              <Text style={styles.admissionLine}>Entry: {ticket.admissionWindow}</Text>
+            ) : null}
+            {ticket.admissionNotes ? (
+              <Text style={styles.admissionNotes}>{ticket.admissionNotes}</Text>
+            ) : null}
+          </View>
+        ) : null}
         <View style={styles.txContainer}>
           <Text style={styles.txLabel}>Transaction Hash</Text>
           <Text style={styles.txValue}>Unavailable</Text>
@@ -775,8 +809,14 @@ const styles = StyleSheet.create({
   },
   detailsRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     justifyContent: 'space-between',
+    gap: 12,
     marginBottom: 16,
+  },
+  detailItem: {
+    minWidth: 110,
+    flexShrink: 1,
   },
   label: {
     fontSize: 12,
@@ -787,6 +827,25 @@ const styles = StyleSheet.create({
     fontSize: 14,
     color: Colors.primaryText,
     fontWeight: '500',
+    flexShrink: 1,
+  },
+  admissionBox: {
+    borderTopWidth: 1,
+    borderTopColor: '#2C2C2E',
+    paddingTop: 12,
+    marginBottom: 12,
+    gap: 4,
+  },
+  admissionLine: {
+    fontSize: 14,
+    color: Colors.primaryText,
+    fontWeight: '600',
+    lineHeight: 20,
+  },
+  admissionNotes: {
+    fontSize: 13,
+    color: Colors.secondaryText,
+    lineHeight: 20,
   },
   txContainer: {
     borderTopWidth: 1,

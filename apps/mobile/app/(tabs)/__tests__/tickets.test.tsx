@@ -127,4 +127,54 @@ describe('TicketsScreen', () => {
     expect(await findByTestId('network-error-banner')).toBeTruthy();
     expect(await findByLabelText('Stellar Meridian 2026, Oct 15, 2026, 1 ticket')).toBeTruthy();
   });
+
+  it('displays actual ticket tier and admission details and omits missing optional fields (#2034)', async () => {
+    mockFetchTickets.mockResolvedValueOnce([
+      {
+        id: 'ticket-vip',
+        eventId: 'event-1',
+        eventTitle: 'Stellar Summit',
+        date: 'Oct 15, 2026',
+        tierName: 'VIP Lounge',
+        seat: 'Row A, Seat 12',
+        entryGate: 'North VIP Gate',
+        admissionWindow: 'Doors open 6:00 PM',
+        admissionNotes: 'Includes backstage lounge access and photo ID check.',
+        txHash: 'hash-vip',
+      },
+      {
+        id: 'ticket-basic',
+        eventId: 'event-1',
+        eventTitle: 'Stellar Summit',
+        date: 'Oct 15, 2026',
+        txHash: 'hash-basic',
+      },
+    ]);
+
+    const { getByText, queryByText, getAllByTestId } = render(<TicketsScreen />);
+    await waitFor(() => {
+      expect(getAllByTestId('ticket-card')).toHaveLength(2);
+    });
+    const cards = getAllByTestId('ticket-card');
+
+    // VIP ticket shows real tier and admission metadata
+    expect(getAllByTestId('ticket-card-tier')).toHaveLength(1);
+    expect(getAllByTestId('ticket-card-admission')).toHaveLength(1);
+    expect(getByText('Gate: North VIP Gate')).toBeTruthy();
+    expect(getByText('Entry: Doors open 6:00 PM')).toBeTruthy();
+    expect(getByText('Includes backstage lounge access and photo ID check.')).toBeTruthy();
+    expect(getByText('Row A, Seat 12')).toBeTruthy();
+
+    // Screen reader label carries tier and admission details for the VIP card
+    const vipCard = cards.find((c) => c.props.accessibilityLabel.includes('ticket-vip'));
+    expect(vipCard?.props.accessibilityLabel).toContain('Tier VIP Lounge');
+    expect(vipCard?.props.accessibilityLabel).toContain('Gate North VIP Gate');
+
+    // Ticket without optional fields omits them cleanly with no placeholder text
+    const basicCard = cards.find((c) => c.props.accessibilityLabel.includes('ticket-basic'));
+    expect(basicCard?.props.accessibilityLabel).not.toContain('Tier ');
+    expect(basicCard?.props.accessibilityLabel).not.toContain('Seat ');
+    expect(queryByText('General Admission')).toBeNull();
+    expect(queryByText('Ticket tier unavailable')).toBeNull();
+  });
 });
