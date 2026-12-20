@@ -22,7 +22,7 @@
  */
 
 import React, { useState, useEffect, useRef } from 'react';
-import { View, Text, StyleSheet, ActivityIndicator } from 'react-native';
+import { View, Text, StyleSheet, ActivityIndicator, TouchableOpacity } from 'react-native';
 import QRCode from 'react-native-qrcode-svg';
 import { generateRotatingPayload, PAYLOAD_WINDOW_S } from '../../lib/crypto';
 import Colors from '@/constants/Colors';
@@ -79,9 +79,33 @@ export default function DynamicQrView({
   }, [ticketId, secretKey]);
 
   if (error) {
+    // Determine whether this looks like a connectivity issue or a crypto failure
+    // so we can give the attendee the right next step.
+    const isNetworkLike = /network|fetch|connect/i.test(error);
+    const retryHint = isNetworkLike
+      ? 'Check your connection and tap Retry.'
+      : 'Tap Retry to regenerate. If the problem persists, contact support.';
+
     return (
       <View style={styles.container} accessibilityRole="alert">
-        <Text style={styles.errorText}>{error}</Text>
+        <Text style={styles.errorLabel} accessibilityLiveRegion="assertive">
+          ⚠ Ticket QR unavailable
+        </Text>
+        <Text style={styles.errorText}>
+          Your ticket QR code could not be generated. {retryHint}
+        </Text>
+        <Text style={styles.errorDetail}>{error}</Text>
+        <TouchableOpacity
+          style={styles.retryButton}
+          onPress={regenerate}
+          accessibilityRole="button"
+          accessibilityLabel="Retry QR code generation"
+        >
+          <Text style={styles.retryButtonText}>Retry</Text>
+        </TouchableOpacity>
+        <Text style={styles.notScannableNote}>
+          This ticket is not currently scannable. Do not present it at the gate.
+        </Text>
       </View>
     );
   }
@@ -140,9 +164,43 @@ const styles = StyleSheet.create({
     marginTop: 4,
     opacity: 0.6,
   },
+  errorLabel: {
+    color: '#FF3B30',
+    fontSize: 15,
+    fontWeight: '700',
+    textAlign: 'center',
+    marginBottom: 8,
+  },
   errorText: {
     color: '#FF3B30',
     fontSize: 13,
     textAlign: 'center',
+    marginBottom: 6,
+  },
+  errorDetail: {
+    color: '#FF3B30',
+    fontSize: 11,
+    textAlign: 'center',
+    opacity: 0.7,
+    marginBottom: 14,
+  },
+  retryButton: {
+    backgroundColor: '#FF3B30',
+    paddingHorizontal: 24,
+    paddingVertical: 10,
+    borderRadius: 8,
+    marginBottom: 12,
+  },
+  retryButtonText: {
+    color: '#FFFFFF',
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  notScannableNote: {
+    color: '#FF3B30',
+    fontSize: 11,
+    textAlign: 'center',
+    opacity: 0.8,
+    fontStyle: 'italic',
   },
 });
