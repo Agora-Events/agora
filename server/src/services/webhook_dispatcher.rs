@@ -6,6 +6,9 @@
 //! - Payload envelope: `{ id, event, timestamp, data }`
 //! - Signature: HMAC-SHA256 over the raw JSON body using the endpoint secret,
 //!   delivered in the `X-Agora-Signature: sha256=<hex>` header.
+//! - Replay protection (Issue #1951): every attempt also carries
+//!   `X-Agora-Timestamp` (Unix seconds) and `X-Agora-Signature-V2`, an
+//!   HMAC-SHA256 over `"{timestamp}.{raw_body}"`.
 //! - SSRF protection (Issue #1950): the host is resolved at delivery time,
 //!   refused if any address is loopback/private/link-local/unspecified, and the
 //!   connection is pinned to the checked address. Redirects are never followed.
@@ -73,6 +76,19 @@ const DISPATCH_TIMEOUT_SECS: u64 = 5;
 pub fn sign_payload(secret: &str, body: &[u8]) -> String {
     let mut mac =
         HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(body);
+    format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+}
+
+/// Compute `sha256=<hex>` over `"{timestamp}.{body}"` (Issue #1951).
+///
+/// Receivers recompute this from the `X-Agora-Timestamp` header and the raw
+/// body, and should reject timestamps that are too old.
+pub fn sign_payload_v2(secret: &str, timestamp: i64, body: &[u8]) -> String {
+    let mut mac =
+        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(timestamp.to_string().as_bytes());
+    mac.update(b".");
     mac.update(body);
     format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
 }
@@ -257,18 +273,25 @@ pub enum DeliveryResult {
     Blocked(String),
 }
 
-/// Build the signed POST for one attempt.
+/// Build the signed POST for one attempt. `timestamp` is the Unix time of the
+/// attempt; both signatures are sent, the original one unchanged.
 fn signed_request(
     client: &reqwest::Client,
     url: &Url,
     secret: &str,
     event: &str,
     body: &[u8],
+    timestamp: i64,
 ) -> reqwest::RequestBuilder {
     client
         .post(url.clone())
         .header("Content-Type", "application/json")
         .header("X-Agora-Signature", sign_payload(secret, body))
+        .header("X-Agora-Timestamp", timestamp.to_string())
+        .header(
+            "X-Agora-Signature-V2",
+            sign_payload_v2(secret, timestamp, body),
+        )
         .header("X-Agora-Event", event)
         .body(body.to_vec())
 }
@@ -280,6 +303,7 @@ async fn send_to_target(
     secret: &str,
     event: &str,
     body: &[u8],
+    timestamp: i64,
 ) -> DeliveryResult {
     let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
     if let Some(host) = &target.pinned_host {
@@ -289,7 +313,7 @@ async fn send_to_target(
         Ok(client) => client,
         Err(e) => return DeliveryResult::Failed(e.to_string()),
     };
-    match signed_request(&client, &target.url, secret, event, body)
+    match signed_request(&client, &target.url, secret, event, body, timestamp)
         .send()
         .await
     {
@@ -311,7 +335,9 @@ pub async fn send_signed_webhook(
 ) -> DeliveryResult {
     let attempt = async {
         match resolve_delivery_target(resolver, url).await {
-            Ok(target) => send_to_target(&target, secret, event, body).await,
+            Ok(target) => {
+                send_to_target(&target, secret, event, body, Utc::now().timestamp()).await
+            }
             Err(TargetError::Blocked(reason)) => DeliveryResult::Blocked(reason),
             Err(TargetError::Lookup(reason)) => DeliveryResult::Failed(reason),
         }
@@ -627,6 +653,14 @@ mod tests {
         }
     }
 
+    /// Independent recomputation of the V2 signature for the tests.
+    fn expected_v2(secret: &str, timestamp: &str, body: &[u8]) -> String {
+        let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(format!("{timestamp}.").as_bytes());
+        mac.update(body);
+        format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+    }
+
     // ---- Issue #1950: DNS-resolved private addresses ----
 
     #[test]
@@ -758,6 +792,14 @@ mod tests {
         (port, requests)
     }
 
+    fn header_value(request: &str, name: &str) -> Option<String> {
+        request.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_string())
+        })
+    }
+
     #[tokio::test]
     async fn blocked_hostname_is_never_contacted() {
         let (port, requests) =
@@ -802,13 +844,93 @@ mod tests {
             addr: SocketAddr::new("127.0.0.1".parse().unwrap(), port),
         };
 
-        let result = send_to_target(&target, SECRET, "EventCreated", b"{\"a\":1}").await;
+        let result =
+            send_to_target(&target, SECRET, "EventCreated", b"{\"a\":1}", 1_700_000_000).await;
 
         assert_eq!(result, DeliveryResult::Response { status: 302 });
         assert_eq!(
             requests.lock().unwrap().len(),
             1,
             "redirect must not be followed"
+        );
+    }
+
+    // ---- Issue #1951: signed timestamp ----
+
+    #[test]
+    fn v2_signature_signs_timestamp_dot_body() {
+        let body = br#"{"event":"EventCreated"}"#;
+        let v2 = sign_payload_v2(SECRET, 1_700_000_000, body);
+        assert_eq!(v2, expected_v2(SECRET, "1700000000", body));
+        // Different from the body-only signature, and bound to the timestamp.
+        assert_ne!(v2, sign_payload(SECRET, body));
+        assert_ne!(v2, sign_payload_v2(SECRET, 1_700_000_001, body));
+    }
+
+    #[test]
+    fn signed_request_carries_timestamp_v2_and_unchanged_v1_headers() {
+        let body = br#"{"id":"1","event":"Ping"}"#;
+        let url = Url::parse("https://hooks.example.test/hook").unwrap();
+        let request = signed_request(
+            &reqwest::Client::new(),
+            &url,
+            SECRET,
+            "Ping",
+            body,
+            1_700_000_123,
+        )
+        .build()
+        .unwrap();
+        let headers = request.headers();
+
+        let timestamp = headers["x-agora-timestamp"].to_str().unwrap();
+        assert_eq!(timestamp, "1700000123");
+        // Old header is unchanged: HMAC over the body alone.
+        assert_eq!(
+            headers["x-agora-signature"].to_str().unwrap(),
+            sign_payload(SECRET, body)
+        );
+        // New header recomputed from the timestamp header and the body.
+        assert_eq!(
+            headers["x-agora-signature-v2"].to_str().unwrap(),
+            expected_v2(SECRET, timestamp, body)
+        );
+        assert_eq!(headers["x-agora-event"].to_str().unwrap(), "Ping");
+    }
+
+    #[tokio::test]
+    async fn delivered_request_verifies_with_v2_signature_on_the_wire() {
+        let (port, requests) =
+            recording_server("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await;
+        let target = DeliveryTarget {
+            url: Url::parse(&format!("http://127.0.0.1:{port}/hook")).unwrap(),
+            pinned_host: None,
+            addr: SocketAddr::new("127.0.0.1".parse().unwrap(), port),
+        };
+        let body = br#"{"id":"abc","event":"EventCreated","data":{}}"#;
+
+        let result = send_to_target(
+            &target,
+            SECRET,
+            "EventCreated",
+            body,
+            Utc::now().timestamp(),
+        )
+        .await;
+        assert_eq!(result, DeliveryResult::Response { status: 200 });
+
+        let requests = requests.lock().unwrap();
+        let request = requests.first().expect("server received the delivery");
+        let timestamp = header_value(request, "x-agora-timestamp").expect("timestamp header");
+        let received_body = request.split_once("\r\n\r\n").unwrap().1.as_bytes();
+        assert_eq!(received_body, body);
+        assert_eq!(
+            header_value(request, "x-agora-signature-v2").expect("v2 header"),
+            expected_v2(SECRET, &timestamp, received_body)
+        );
+        assert_eq!(
+            header_value(request, "x-agora-signature").expect("v1 header"),
+            sign_payload(SECRET, received_body)
         );
     }
 }

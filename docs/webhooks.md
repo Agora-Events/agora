@@ -87,6 +87,8 @@ Request headers:
 | `Content-Type` | `application/json` |
 | `X-Agora-Event` | Event name |
 | `X-Agora-Signature` | `sha256=` followed by the lowercase hex HMAC-SHA256 of the raw body |
+| `X-Agora-Timestamp` | Unix time in seconds of this delivery attempt |
+| `X-Agora-Signature-V2` | `sha256=` followed by the lowercase hex HMAC-SHA256 of `"{timestamp}.{raw_body}"` |
 
 ## Verifying the signature
 
@@ -100,6 +102,17 @@ the same value `sign_payload(secret, body)` produces on the server.
 3. Compare it to the header with a **constant-time** comparison.
 4. Reject the request with `401` if it doesn't match. Parse the JSON only after it
    matches.
+
+### Rejecting replays with the timestamp
+
+`X-Agora-Signature` only covers the body, so a captured request still verifies
+later. `X-Agora-Signature-V2` is `sha256=<hex>` where `<hex>` is the
+HMAC-SHA256 of `<X-Agora-Timestamp>.<raw body>` (the timestamp header value, a
+dot, then the exact raw body bytes), keyed with the same endpoint secret. Check
+it the same way as above (constant-time compare), then reject the request if
+the timestamp is too old, for example more than 5 minutes from your clock. Each
+retry and redelivery carries a fresh timestamp and signature. The original
+`X-Agora-Signature` header is still sent, unchanged.
 
 ### Test vector
 
