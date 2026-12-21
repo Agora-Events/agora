@@ -334,7 +334,9 @@ async fn load_listing_as_seller(
 /// the contract would refuse to settle.
 ///
 /// Idempotent by `payment_id`: re-posting updates the listing in place, which
-/// is what a seller re-listing a cancelled ticket does.
+/// is what a seller re-listing a cancelled ticket does. A buyer who acquired
+/// the ticket through an earlier resale takes over the settled (`sold`) or
+/// `cancelled` row left behind by the previous seller.
 pub async fn create_listing(
     State(state): State<MarketplaceState>,
     headers: HeaderMap,
@@ -349,11 +351,29 @@ pub async fn create_listing(
         return e.into_response();
     }
 
-    // A ticket already sold on this market cannot be re-listed by the same
-    // seller — they no longer own it. Guarding here keeps a stale client from
-    // resurrecting a settled listing.
+    // Only the current holder may list. Ownership lives in `tickets` (kept in
+    // sync from on-chain transfers), not in `resale_listings`, so a seller
+    // whose ticket already sold cannot resurrect a settled listing.
+    match sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM tickets WHERE stellar_id = $1 AND owner_wallet = $2",
+    )
+    .bind(&payload.payment_id)
+    .bind(&seller)
+    .fetch_one(&state.pool)
+    .await
+    {
+        Ok(0) => {
+            return AppError::Forbidden("You do not own this ticket".to_string()).into_response()
+        }
+        Ok(_) => {}
+        Err(e) => return AppError::DatabaseError(e).into_response(),
+    }
+
+    // Only a live listing by someone else blocks this one. Sold or cancelled
+    // rows from a previous owner are taken over by the upsert below.
     match sqlx::query_scalar::<_, String>(
-        "SELECT status FROM resale_listings WHERE payment_id = $1 AND seller_wallet <> $2",
+        "SELECT status FROM resale_listings
+         WHERE payment_id = $1 AND seller_wallet <> $2 AND status = 'active'",
     )
     .bind(&payload.payment_id)
     .bind(&seller)
@@ -368,6 +388,9 @@ pub async fn create_listing(
         Err(e) => return AppError::DatabaseError(e).into_response(),
     }
 
+    // The `WHERE` on the conflict arm closes the race between the check above
+    // and this write: if another seller's listing went active in between, no
+    // row is returned and the request is refused rather than overwriting it.
     let listing = match sqlx::query_as::<_, ResaleListingRow>(
         r#"
         INSERT INTO resale_listings (
@@ -377,6 +400,7 @@ pub async fn create_listing(
         VALUES ($1, $2, $3, $4, $5, $6, $7, 'active')
         ON CONFLICT (payment_id) DO UPDATE
             SET event_id          = EXCLUDED.event_id,
+                seller_wallet     = EXCLUDED.seller_wallet,
                 price_stroops     = EXCLUDED.price_stroops,
                 max_price_stroops = EXCLUDED.max_price_stroops,
                 royalty_bps       = EXCLUDED.royalty_bps,
@@ -385,6 +409,8 @@ pub async fn create_listing(
                 buyer_wallet      = NULL,
                 sale_tx_hash      = NULL,
                 sold_at           = NULL
+            WHERE resale_listings.status <> 'active'
+               OR resale_listings.seller_wallet = EXCLUDED.seller_wallet
         RETURNING *
         "#,
     )
@@ -395,10 +421,14 @@ pub async fn create_listing(
     .bind(payload.max_price_stroops)
     .bind(payload.royalty_bps)
     .bind(payload.listing_tx_hash.as_deref())
-    .fetch_one(&state.pool)
+    .fetch_optional(&state.pool)
     .await
     {
-        Ok(l) => l,
+        Ok(Some(l)) => l,
+        Ok(None) => {
+            return AppError::Forbidden("This ticket is listed by a different seller".to_string())
+                .into_response()
+        }
         Err(e) => {
             tracing::error!("Failed to create resale listing: {:?}", e);
             return AppError::DatabaseError(e).into_response();

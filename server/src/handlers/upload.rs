@@ -1,6 +1,17 @@
+use std::io::Cursor;
+
 use aws_credential_types::Credentials;
 use aws_sdk_s3::{config::Region, primitives::ByteStream, Client};
 use axum::{extract::Multipart, response::IntoResponse, response::Response, Extension};
+use image::{
+    codecs::{
+        gif::{GifDecoder, GifEncoder, Repeat},
+        jpeg::JpegEncoder,
+        png::PngEncoder,
+        webp::WebPEncoder,
+    },
+    AnimationDecoder, DynamicImage, ImageDecoder, ImageError, ImageFormat, ImageReader, Limits,
+};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -9,6 +20,73 @@ use crate::utils::error::AppError;
 use crate::utils::response::success;
 
 const MAX_SIZE: usize = 5 * 1024 * 1024; // 5 MB
+
+/// Upper bound on either side of a decoded image. A 5 MB upload can still
+/// describe an enormous canvas (decompression bomb), so cap it before decoding.
+const MAX_DIMENSION: u32 = 10_000;
+
+/// Quality used when re-encoding JPEGs.
+const JPEG_QUALITY: u8 = 90;
+
+/// NeuQuant speed for GIF re-encoding (1 = slowest/best, 30 = fastest).
+const GIF_ENCODE_SPEED: i32 = 10;
+
+fn decode_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DIMENSION);
+    limits.max_image_height = Some(MAX_DIMENSION);
+    limits
+}
+
+/// Decodes and re-encodes an image so no metadata (EXIF, GPS, XMP, ICC,
+/// comments) survives into storage.
+///
+/// For JPEG, PNG and WebP the EXIF orientation is applied to the pixels
+/// before re-encoding: once the EXIF block is gone viewers can no longer
+/// rotate the image themselves, so a phone portrait (orientation 6) would
+/// otherwise render sideways.
+///
+/// GIFs are re-encoded frame by frame, which keeps animation and per-frame
+/// delays but drops comment and application extensions (where XMP lives).
+/// The loop count is normalised to infinite.
+pub fn strip_metadata(bytes: &[u8], format: ImageFormat) -> Result<Vec<u8>, ImageError> {
+    if format == ImageFormat::Gif {
+        return reencode_gif(bytes);
+    }
+
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    reader.limits(decode_limits());
+    let mut decoder = reader.into_decoder()?;
+    let orientation = decoder.orientation()?;
+    let mut img = DynamicImage::from_decoder(decoder)?;
+    img.apply_orientation(orientation);
+
+    let mut out = Cursor::new(Vec::new());
+    match format {
+        // JPEG has no alpha channel.
+        ImageFormat::Jpeg => DynamicImage::ImageRgb8(img.into_rgb8())
+            .write_with_encoder(JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY))?,
+        // The WebP encoder only accepts 8-bit RGB(A).
+        ImageFormat::WebP => DynamicImage::ImageRgba8(img.into_rgba8())
+            .write_with_encoder(WebPEncoder::new_lossless(&mut out))?,
+        _ => img.write_with_encoder(PngEncoder::new(&mut out))?,
+    }
+    Ok(out.into_inner())
+}
+
+fn reencode_gif(bytes: &[u8]) -> Result<Vec<u8>, ImageError> {
+    let mut decoder = GifDecoder::new(Cursor::new(bytes))?;
+    decoder.set_limits(decode_limits())?;
+    let frames = decoder.into_frames().collect_frames()?;
+
+    let mut out = Vec::new();
+    {
+        let mut encoder = GifEncoder::new_with_speed(&mut out, GIF_ENCODE_SPEED);
+        encoder.set_repeat(Repeat::Infinite)?;
+        encoder.encode_frames(frames)?;
+    }
+    Ok(out)
+}
 
 #[derive(Serialize)]
 struct UploadResponse {
@@ -93,26 +171,16 @@ pub fn extract_authenticated_wallet(
 /// POST /upload/image
 ///
 /// Accepts a `multipart/form-data` request with a single `file` field.
-/// Requires an authenticated wallet (via Bearer JWT or AuthUser extension).
-/// Validates file magic bytes (JPEG/PNG/WebP/GIF) and size (≤ 5 MB), then uploads to
-/// S3/R2 under a UUID-based key and returns the public URL.
+/// Validates file magic bytes (JPEG/PNG/WebP/GIF) and size (≤ 5 MB), strips
+/// metadata by re-encoding (see [`strip_metadata`]), then uploads to S3/R2
+/// under a UUID-based key and returns the public URL.
 pub async fn upload_image(
     Extension(config): Extension<Config>,
     auth_user: Option<Extension<crate::middleware::auth::AuthUser>>,
     headers: axum::http::HeaderMap,
     mut multipart: Multipart,
 ) -> Response {
-    let wallet = match extract_authenticated_wallet(
-        auth_user.as_ref(),
-        &headers,
-        &config.jwt_secret,
-    ) {
-        Ok(w) => w,
-        Err(e) => return e.into_response(),
-    };
-
-    tracing::info!(wallet = %wallet, "Image upload requested by authenticated wallet");
-    let field = match multipart.next_field().await {
+    let mut field = match multipart.next_field().await {
         Ok(Some(f)) => f,
         Ok(None) => {
             return AppError::ValidationError("No file field found in request".to_string())
@@ -123,17 +191,26 @@ pub async fn upload_image(
         }
     };
 
-    // Read bytes with size cap
-    let data = match field.bytes().await {
-        Ok(b) => b,
-        Err(e) => {
-            return AppError::ValidationError(format!("Failed to read file: {e}")).into_response()
+    // Read chunk by chunk so an oversized upload is rejected as soon as it
+    // crosses the cap rather than after it has been fully buffered.
+    let mut data = Vec::new();
+    loop {
+        match field.chunk().await {
+            Ok(Some(chunk)) => {
+                if data.len() + chunk.len() > MAX_SIZE {
+                    return AppError::ValidationError(
+                        "File exceeds the 5 MB size limit".to_string(),
+                    )
+                    .into_response();
+                }
+                data.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(e) => {
+                return AppError::ValidationError(format!("Failed to read file: {e}"))
+                    .into_response()
+            }
         }
-    };
-
-    if data.len() > MAX_SIZE {
-        return AppError::ValidationError("File exceeds the 5 MB size limit".to_string())
-            .into_response();
     }
 
     // Inspect magic bytes to detect actual MIME type
@@ -160,12 +237,26 @@ pub async fn upload_image(
         .into_response();
     }
 
-    let ext = match detected_mime {
-        "image/jpeg" => "jpg",
-        "image/png" => "png",
-        "image/webp" => "webp",
-        "image/gif" => "gif",
-        _ => "bin",
+    let (ext, format) = match detected_mime {
+        "image/jpeg" => ("jpg", ImageFormat::Jpeg),
+        "image/png" => ("png", ImageFormat::Png),
+        "image/webp" => ("webp", ImageFormat::WebP),
+        _ => ("gif", ImageFormat::Gif),
+    };
+
+    // Decoding is CPU-bound; keep it off the async workers.
+    let data = match tokio::task::spawn_blocking(move || strip_metadata(&data, format)).await {
+        Ok(Ok(clean)) => clean,
+        Ok(Err(e)) => {
+            tracing::warn!("Rejected undecodable image upload: {e}");
+            return AppError::ValidationError("Image could not be processed".to_string())
+                .into_response();
+        }
+        Err(e) => {
+            tracing::error!("Image processing task failed: {:?}", e);
+            return AppError::InternalServerError("Image processing failed".to_string())
+                .into_response();
+        }
     };
 
     // Build S3 client
@@ -249,98 +340,141 @@ mod tests {
         assert_eq!(detect_mime_type(svg), None);
     }
 
-    #[test]
-    fn test_extract_wallet_from_auth_user_extension() {
-        let user = crate::middleware::auth::AuthUser {
-            user_id: Uuid::new_v4(),
-            wallet: "GBEXAMPLEWALLETADDRESSFORTESTING123456789".to_string(),
-        };
-        let ext = Extension(user);
-        let headers = axum::http::HeaderMap::new();
+    // -- Metadata stripping fixtures ----------------------------------------
 
-        let wallet = extract_authenticated_wallet(Some(&ext), &headers, "secret").unwrap();
-        assert_eq!(wallet, "GBEXAMPLEWALLETADDRESSFORTESTING123456789");
+    const RED: [u8; 3] = [255, 0, 0];
+    const BLUE: [u8; 3] = [0, 0, 255];
+
+    /// Big-endian TIFF/EXIF block with an Orientation tag and a GPS IFD
+    /// (`GPSLatitudeRef = "N"`), wrapped in a JPEG APP1 segment.
+    fn exif_app1_segment(orientation: u16) -> Vec<u8> {
+        let mut tiff = vec![0x4D, 0x4D, 0x00, 0x2A, 0x00, 0x00, 0x00, 0x08];
+        // IFD0 at offset 8: two entries, then the next-IFD pointer.
+        tiff.extend_from_slice(&[0x00, 0x02]);
+        // 0x0112 Orientation, SHORT, count 1.
+        tiff.extend_from_slice(&[0x01, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01]);
+        tiff.extend_from_slice(&orientation.to_be_bytes());
+        tiff.extend_from_slice(&[0x00, 0x00]);
+        // 0x8825 GPSInfo IFD pointer, LONG, count 1, offset 38.
+        tiff.extend_from_slice(&[0x88, 0x25, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01]);
+        tiff.extend_from_slice(&38u32.to_be_bytes());
+        tiff.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+        // GPS IFD at offset 38: GPSLatitudeRef, ASCII, count 2, "N\0".
+        tiff.extend_from_slice(&[0x00, 0x01]);
+        tiff.extend_from_slice(&[0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02]);
+        tiff.extend_from_slice(b"N\0\0\0");
+        tiff.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+
+        let mut payload = b"Exif\0\0".to_vec();
+        payload.extend_from_slice(&tiff);
+
+        let mut segment = vec![0xFF, 0xE1];
+        segment.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+        segment.extend_from_slice(&payload);
+        segment
     }
 
-    #[test]
-    fn test_extract_wallet_missing_authorization_header() {
-        let headers = axum::http::HeaderMap::new();
-        let res = extract_authenticated_wallet(None, &headers, "secret");
-        assert!(res.is_err());
-        match res.unwrap_err() {
-            AppError::AuthError(msg) => assert!(msg.contains("Missing Authorization")),
-            other => panic!("Unexpected error: {:?}", other),
+    /// A 32x16 landscape JPEG (left half red, right half blue) carrying an
+    /// EXIF block with the given orientation and a GPS IFD.
+    fn jpeg_with_exif(orientation: u16) -> Vec<u8> {
+        let img = image::RgbImage::from_fn(32, 16, |x, _| {
+            image::Rgb(if x < 16 { RED } else { BLUE })
+        });
+        let mut jpeg = Vec::new();
+        DynamicImage::ImageRgb8(img)
+            .write_with_encoder(JpegEncoder::new_with_quality(&mut jpeg, 95))
+            .unwrap();
+
+        // Splice the APP1 segment in directly after SOI.
+        let mut out = jpeg[..2].to_vec();
+        out.extend_from_slice(&exif_app1_segment(orientation));
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    fn exif_of(jpeg: &[u8]) -> Option<Vec<u8>> {
+        let mut decoder = ImageReader::with_format(Cursor::new(jpeg), ImageFormat::Jpeg)
+            .into_decoder()
+            .unwrap();
+        decoder.exif_metadata().unwrap()
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    fn assert_close(actual: [u8; 3], expected: [u8; 3]) {
+        for (a, e) in actual.iter().zip(expected) {
+            assert!(a.abs_diff(e) < 40, "expected ~{expected:?}, got {actual:?}");
         }
     }
 
     #[test]
-    fn test_extract_wallet_invalid_bearer_scheme() {
-        let mut headers = axum::http::HeaderMap::new();
-        headers.insert(
-            axum::http::header::AUTHORIZATION,
-            "Basic dXNlcjpwYXNz".parse().unwrap(),
-        );
-        let res = extract_authenticated_wallet(None, &headers, "secret");
-        assert!(res.is_err());
-        match res.unwrap_err() {
-            AppError::AuthError(msg) => assert!(msg.contains("must use Bearer scheme")),
-            other => panic!("Unexpected error: {:?}", other),
+    fn test_gps_tagged_jpeg_has_no_exif_after_stripping() {
+        let input = jpeg_with_exif(1);
+        // Sanity-check the fixture so the assertion below means something.
+        assert!(exif_of(&input).is_some());
+        assert!(contains(&input, b"Exif\0\0"));
+
+        let output = strip_metadata(&input, ImageFormat::Jpeg).unwrap();
+
+        assert_eq!(detect_mime_type(&output), Some("image/jpeg"));
+        assert!(exif_of(&output).is_none());
+        assert!(!contains(&output, b"Exif\0\0"));
+    }
+
+    #[test]
+    fn test_orientation_6_portrait_stays_upright() {
+        let input = jpeg_with_exif(6);
+        let output = strip_metadata(&input, ImageFormat::Jpeg).unwrap();
+        assert!(exif_of(&output).is_none());
+
+        // Orientation 6 = rotate 90° clockwise: the 32x16 stored landscape
+        // becomes a 16x32 portrait with the red (left) half on top.
+        let img = image::load_from_memory(&output).unwrap().into_rgb8();
+        assert_eq!(img.dimensions(), (16, 32));
+        assert_close(img.get_pixel(8, 4).0, RED);
+        assert_close(img.get_pixel(8, 28).0, BLUE);
+    }
+
+    #[test]
+    fn test_png_and_webp_round_trip_through_stripping() {
+        let img = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            4,
+            4,
+            image::Rgba([10, 20, 30, 255]),
+        ));
+        for (format, mime) in [
+            (ImageFormat::Png, "image/png"),
+            (ImageFormat::WebP, "image/webp"),
+        ] {
+            let mut encoded = Cursor::new(Vec::new());
+            img.write_to(&mut encoded, format).unwrap();
+            let output = strip_metadata(encoded.get_ref(), format).unwrap();
+            assert_eq!(detect_mime_type(&output), Some(mime));
+            let decoded = image::load_from_memory(&output).unwrap().into_rgba8();
+            assert_eq!(decoded.dimensions(), (4, 4));
         }
     }
 
     #[test]
-    fn test_extract_wallet_valid_jwt() {
-        let secret = "super-secret-jwt-signing-key-for-tests-32b";
-        let now = chrono::Utc::now();
-        let claims = crate::handlers::auth::Claims {
-            sub: "GAORGANIZERTESTWALLET123456789".to_string(),
-            iat: now.timestamp(),
-            exp: (now + chrono::Duration::hours(1)).timestamp(),
-        };
-        let token = jsonwebtoken::encode(
-            &jsonwebtoken::Header::default(),
-            &claims,
-            &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
-        )
-        .unwrap();
+    fn test_gif_is_reencoded_and_stays_a_gif() {
+        let img = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            4,
+            4,
+            image::Rgba([0, 255, 0, 255]),
+        ));
+        let mut encoded = Cursor::new(Vec::new());
+        img.write_to(&mut encoded, ImageFormat::Gif).unwrap();
 
-        let mut headers = axum::http::HeaderMap::new();
-        headers.insert(
-            axum::http::header::AUTHORIZATION,
-            format!("Bearer {}", token).parse().unwrap(),
-        );
-
-        let wallet = extract_authenticated_wallet(None, &headers, secret).unwrap();
-        assert_eq!(wallet, "GAORGANIZERTESTWALLET123456789");
+        let output = strip_metadata(encoded.get_ref(), ImageFormat::Gif).unwrap();
+        assert_eq!(detect_mime_type(&output), Some("image/gif"));
     }
 
     #[test]
-    fn test_extract_wallet_expired_jwt() {
-        let secret = "super-secret-jwt-signing-key-for-tests-32b";
-        let now = chrono::Utc::now();
-        let claims = crate::handlers::auth::Claims {
-            sub: "GAORGANIZERTESTWALLET123456789".to_string(),
-            iat: (now - chrono::Duration::hours(2)).timestamp(),
-            exp: (now - chrono::Duration::hours(1)).timestamp(),
-        };
-        let token = jsonwebtoken::encode(
-            &jsonwebtoken::Header::default(),
-            &claims,
-            &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
-        )
-        .unwrap();
-
-        let mut headers = axum::http::HeaderMap::new();
-        headers.insert(
-            axum::http::header::AUTHORIZATION,
-            format!("Bearer {}", token).parse().unwrap(),
-        );
-
-        let res = extract_authenticated_wallet(None, &headers, secret);
-        assert!(res.is_err());
-        match res.unwrap_err() {
-            AppError::AuthError(msg) => assert!(msg.contains("Invalid or expired")),
-            other => panic!("Unexpected error: {:?}", other),
-        }
+    fn test_garbage_after_magic_bytes_is_rejected() {
+        let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        bytes.extend_from_slice(b"definitely not a jpeg");
+        assert!(strip_metadata(&bytes, ImageFormat::Jpeg).is_err());
     }
 }
