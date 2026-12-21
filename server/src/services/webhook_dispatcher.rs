@@ -31,10 +31,12 @@ type HmacSha256 = Hmac<Sha256>;
 /// Number of delivery attempts per endpoint (including the first try).
 const MAX_ATTEMPTS: u32 = 3;
 
-/// IP addresses that are rejected for webhook deliveries to prevent SSRF
-/// (Server-Side Request Forgery) and DNS rebinding attacks: loopback, private,
-/// link-local (which includes the 169.254.169.254 cloud metadata address),
-/// unspecified, multicast and broadcast ranges, for both IPv4 and IPv6.
+/// Whether webhook deliveries to `ip` are refused (SSRF / DNS rebinding
+/// protection). Anything that is not a global unicast address is protected:
+/// loopback, private, link-local (incl. the 169.254.169.254 cloud metadata
+/// address), shared/CGNAT, benchmarking, documentation, reserved, multicast
+/// and unspecified ranges. IPv6 addresses that embed an IPv4 address
+/// (IPv4-mapped, IPv4-compatible, NAT64, 6to4) are judged by that address.
 ///
 /// Applied at delivery time to every address the endpoint host resolves to.
 fn is_protected_ip(ip: &IpAddr) -> bool {
@@ -45,25 +47,49 @@ fn is_protected_ip(ip: &IpAddr) -> bool {
 }
 
 fn is_protected_ipv4(ip: &Ipv4Addr) -> bool {
-    ip.is_loopback()      // 127.0.0.0/8
-        || ip.is_private()    // 10/8, 172.16/12, 192.168/16
+    let [a, b, c, _] = ip.octets();
+    ip.is_loopback() // 127.0.0.0/8
+        || ip.is_private() // 10/8, 172.16/12, 192.168/16
         || ip.is_link_local() // 169.254/16, incl. 169.254.169.254 metadata
-        || ip.is_unspecified()
-        || ip.is_multicast()
+        || ip.is_multicast() // 224.0.0.0/4
         || ip.is_broadcast()
+        || ip.is_documentation() // 192.0.2/24, 198.51.100/24, 203.0.113/24
+        || a == 0 // 0.0.0.0/8 "this network", incl. unspecified
+        || (a == 100 && (b & 0xc0) == 64) // 100.64.0.0/10 shared address space (CGNAT)
+        || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 IETF protocol assignments
+        || (a == 198 && (b & 0xfe) == 18) // 198.18.0.0/15 benchmarking
+        || a >= 240 // 240.0.0.0/4 reserved
 }
 
 fn is_protected_ipv6(ip: &Ipv6Addr) -> bool {
-    // ::ffff:a.b.c.d is just an IPv4 address in disguise.
+    let seg = ip.segments();
+    let o = ip.octets();
+
+    // Forms that embed an IPv4 address are judged by the embedded address.
     if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_protected_ipv4(&v4);
+        return is_protected_ipv4(&v4); // ::ffff:0:0/96
     }
-    let first = ip.segments()[0];
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || (first & 0xfe00) == 0xfc00 // unique-local fc00::/7, incl. fd00:ec2::254 metadata
-        || (first & 0xffc0) == 0xfe80 // link-local fe80::/10
+    if seg[..6] == [0; 6] {
+        // ::/96 IPv4-compatible (this also covers :: and ::1)
+        return is_protected_ipv4(&Ipv4Addr::new(o[12], o[13], o[14], o[15]));
+    }
+    if seg[0] == 0x64 && seg[1] == 0xff9b && seg[2..6] == [0; 4] {
+        // 64:ff9b::/96 NAT64
+        return is_protected_ipv4(&Ipv4Addr::new(o[12], o[13], o[14], o[15]));
+    }
+    if seg[0] == 0x64 && seg[1] == 0xff9b && seg[2] == 1 {
+        // 64:ff9b:1::/48 local-use NAT64 (RFC 6052 /48 layout skips octet 8)
+        return is_protected_ipv4(&Ipv4Addr::new(o[6], o[7], o[9], o[10]));
+    }
+    if seg[0] == 0x2002 {
+        // 2002::/16 6to4
+        return is_protected_ipv4(&Ipv4Addr::new(o[2], o[3], o[4], o[5]));
+    }
+
+    // Everything outside 2000::/3 is not global unicast: unspecified, loopback,
+    // unique-local fc00::/7, link-local fe80::/10, site-local fec0::/10,
+    // multicast ff00::/8, ...
+    (seg[0] & 0xe000) != 0x2000 || (seg[0] == 0x2001 && seg[1] == 0x0db8) // 2001:db8::/32 documentation
 }
 
 /// Base backoff delay in seconds; doubled each retry.
@@ -214,6 +240,14 @@ pub struct DeliveryTarget {
     addr: SocketAddr,
 }
 
+/// Reason stored for a blocked delivery. Deliberately generic: failures are
+/// readable through the API, so it must not reveal what the host resolved to.
+/// The host and address go to the debug log only.
+const BLOCKED_REASON: &str = "destination resolves to a disallowed address";
+
+/// Reason stored when DNS gives no usable answer (details go to the debug log).
+const RESOLVE_FAILED_REASON: &str = "could not resolve host";
+
 /// Why a delivery target was not produced.
 #[derive(Debug, PartialEq, Eq)]
 pub enum TargetError {
@@ -238,7 +272,8 @@ pub async fn resolve_delivery_target(
         Some(Host::Ipv6(ip)) => (ip.to_string(), vec![IpAddr::V6(ip)], None),
         Some(Host::Domain(domain)) => {
             let ips = resolver.resolve(domain, port).await.map_err(|e| {
-                TargetError::Lookup(format!("DNS lookup for '{domain}' failed: {e}"))
+                tracing::debug!(host = %domain, error = %e, "webhook host lookup failed");
+                TargetError::Lookup(RESOLVE_FAILED_REASON.to_string())
             })?;
             (domain.to_string(), ips, Some(domain.to_string()))
         }
@@ -246,13 +281,12 @@ pub async fn resolve_delivery_target(
     };
 
     if let Some(ip) = ips.iter().find(|ip| is_protected_ip(ip)) {
-        return Err(TargetError::Blocked(format!(
-            "webhook delivery blocked: host '{host}' resolves to {ip}, \
-             a loopback/private/link-local/unspecified address"
-        )));
+        tracing::debug!(%host, %ip, "webhook delivery blocked: host resolves to a protected address");
+        return Err(TargetError::Blocked(BLOCKED_REASON.to_string()));
     }
     let ip = ips.first().ok_or_else(|| {
-        TargetError::Lookup(format!("DNS lookup for '{host}' returned no addresses"))
+        tracing::debug!(%host, "webhook host lookup returned no addresses");
+        TargetError::Lookup(RESOLVE_FAILED_REASON.to_string())
     })?;
 
     Ok(DeliveryTarget {
@@ -305,7 +339,11 @@ async fn send_to_target(
     body: &[u8],
     timestamp: i64,
 ) -> DeliveryResult {
-    let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    // No proxy: an HTTP(S)_PROXY from the environment would connect somewhere
+    // other than the address we checked.
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none());
     if let Some(host) = &target.pinned_host {
         builder = builder.resolve(host, target.addr);
     }
@@ -629,6 +667,10 @@ mod tests {
 
     const SECRET: &str = "whsec_test_secret";
 
+    /// Tests that send real requests share this lock with the one that sets
+    /// proxy environment variables, so the variables cannot leak into them.
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// Resolver that answers from a fixed table and never touches real DNS.
     struct StubResolver(HashMap<&'static str, Vec<IpAddr>>);
 
@@ -664,26 +706,86 @@ mod tests {
     // ---- Issue #1950: DNS-resolved private addresses ----
 
     #[test]
-    fn protected_ip_ranges_are_detected() {
+    fn non_global_ipv4_ranges_are_blocked() {
         for ip in [
-            "127.0.0.1",
-            "10.0.0.5",
-            "172.16.0.1",
-            "192.168.1.1",
-            "169.254.169.254",
-            "0.0.0.0",
-            "::1",
-            "::",
-            "fe80::1",
-            "fd00:ec2::254",
-            "::ffff:10.0.0.5",
+            "0.0.0.0",         // unspecified
+            "0.1.2.3",         // 0.0.0.0/8
+            "127.0.0.1",       // loopback
+            "10.0.0.5",        // private
+            "172.16.0.1",      // private
+            "172.31.255.255",  // private
+            "192.168.1.1",     // private
+            "169.254.169.254", // link-local / cloud metadata
+            "100.64.0.1",      // CGNAT 100.64.0.0/10
+            "100.127.255.255", // CGNAT upper edge
+            "100.100.100.200", // Alibaba metadata, inside CGNAT
+            "192.0.0.8",       // 192.0.0.0/24
+            "192.0.2.1",       // documentation
+            "198.51.100.1",    // documentation
+            "203.0.113.1",     // documentation
+            "198.18.0.1",      // benchmarking 198.18.0.0/15
+            "198.19.255.255",  // benchmarking upper edge
+            "224.0.0.1",       // multicast
+            "240.0.0.1",       // reserved 240.0.0.0/4
+            "255.255.255.255", // broadcast
         ] {
             assert!(
                 is_protected_ip(&ip.parse().unwrap()),
                 "{ip} should be blocked"
             );
         }
-        for ip in ["93.184.216.34", "8.8.8.8", "2606:4700:4700::1111"] {
+    }
+
+    #[test]
+    fn non_global_ipv6_ranges_are_blocked() {
+        for ip in [
+            "::",               // unspecified
+            "::1",              // loopback
+            "::ffff:127.0.0.1", // IPv4-mapped loopback
+            "::ffff:169.254.169.254",
+            "::ffff:10.0.0.5",       // IPv4-mapped private
+            "::10.0.0.1",            // IPv4-compatible private
+            "64:ff9b::a00:1",        // NAT64 of 10.0.0.1
+            "64:ff9b::7f00:1",       // NAT64 of 127.0.0.1
+            "64:ff9b::a9fe:a9fe",    // NAT64 of 169.254.169.254
+            "64:ff9b:1:a00:0:100::", // local-use NAT64 /48 of 10.0.0.1
+            "2002:a00:1::",          // 6to4 of 10.0.0.1
+            "2002:7f00:1::",         // 6to4 of 127.0.0.1
+            "2002:a9fe:a9fe::1",     // 6to4 of 169.254.169.254
+            "fc00::1",               // unique-local
+            "fd00:ec2::254",         // AWS IPv6 metadata (unique-local)
+            "fe80::1",               // link-local
+            "febf::1",               // link-local upper edge
+            "fec0::1",               // site-local
+            "ff02::1",               // multicast
+            "2001:db8::1",           // documentation
+            "2001:db8:ffff::1",      // documentation
+            "4000::1",               // outside 2000::/3, not global unicast
+        ] {
+            assert!(
+                is_protected_ip(&ip.parse().unwrap()),
+                "{ip} should be blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn global_addresses_are_allowed() {
+        for ip in [
+            "8.8.8.8",
+            "93.184.216.34",
+            "100.63.255.255", // just below CGNAT
+            "100.128.0.0",    // just above CGNAT
+            "172.32.0.1",     // just above 172.16.0.0/12
+            "198.17.255.255", // just below benchmarking
+            "198.20.0.0",     // just above benchmarking
+            "1.1.1.1",
+            "2606:4700:4700::1111",
+            "2001:4860:4860::8888",
+            "::ffff:8.8.8.8",   // IPv4-mapped public
+            "64:ff9b::808:808", // NAT64 of 8.8.8.8
+            "2002:808:808::1",  // 6to4 of 8.8.8.8
+        ] {
             assert!(
                 !is_protected_ip(&ip.parse().unwrap()),
                 "{ip} should be allowed"
@@ -704,8 +806,10 @@ mod tests {
             let url = format!("https://{host}.example.test/hook");
             match resolve_delivery_target(&resolver, &url).await {
                 Err(TargetError::Blocked(reason)) => {
-                    assert!(reason.contains(&format!("{host}.example.test")), "{reason}");
-                    assert!(reason.contains("blocked"), "{reason}");
+                    assert_eq!(reason, BLOCKED_REASON);
+                    // The stored reason must not leak the host or resolved address.
+                    assert!(!reason.contains(host), "{reason}");
+                    assert!(!reason.chars().any(|c| c.is_ascii_digit()), "{reason}");
                 }
                 other => panic!("{url} should be blocked, got {other:?}"),
             }
@@ -741,10 +845,13 @@ mod tests {
     #[tokio::test]
     async fn dns_failure_is_a_retryable_lookup_error() {
         let resolver = StubResolver::new(&[]);
-        assert!(matches!(
-            resolve_delivery_target(&resolver, "https://gone.example.test/hook").await,
-            Err(TargetError::Lookup(_))
-        ));
+        // The stored reason is generic: the resolver's own error text stays out.
+        assert_eq!(
+            resolve_delivery_target(&resolver, "https://gone.example.test/hook")
+                .await
+                .unwrap_err(),
+            TargetError::Lookup(RESOLVE_FAILED_REASON.to_string())
+        );
     }
 
     /// Minimal HTTP server: answers every request with `response` and records
@@ -818,8 +925,9 @@ mod tests {
 
         match result {
             DeliveryResult::Blocked(reason) => {
-                assert!(reason.contains("internal.example.test"), "{reason}");
-                assert!(reason.contains("127.0.0.1"), "{reason}");
+                assert_eq!(reason, BLOCKED_REASON);
+                assert!(!reason.contains("internal.example.test"), "{reason}");
+                assert!(!reason.contains("127.0.0.1"), "{reason}");
             }
             other => panic!("expected Blocked, got {other:?}"),
         }
@@ -832,6 +940,7 @@ mod tests {
 
     #[tokio::test]
     async fn delivery_connects_to_the_checked_address_and_does_not_follow_redirects() {
+        let _guard = ENV_LOCK.lock().await;
         let (port, requests) = recording_server(
             "HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:1/elsewhere\r\ncontent-length: 0\r\n\r\n",
         )
@@ -852,6 +961,38 @@ mod tests {
             requests.lock().unwrap().len(),
             1,
             "redirect must not be followed"
+        );
+    }
+
+    #[tokio::test]
+    async fn delivery_ignores_proxy_environment_variables() {
+        let _guard = ENV_LOCK.lock().await;
+        let ok = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+        let (proxy_port, proxy_requests) = recording_server(ok).await;
+        let (port, requests) = recording_server(ok).await;
+        let proxy = format!("http://127.0.0.1:{proxy_port}");
+        let target = DeliveryTarget {
+            url: Url::parse(&format!("http://pinned.example.test:{port}/hook")).unwrap(),
+            pinned_host: Some("pinned.example.test".to_string()),
+            addr: SocketAddr::new("127.0.0.1".parse().unwrap(), port),
+        };
+
+        let result = temp_env::async_with_vars(
+            [
+                ("HTTP_PROXY", Some(proxy.as_str())),
+                ("http_proxy", Some(proxy.as_str())),
+                ("NO_PROXY", None),
+                ("no_proxy", None),
+            ],
+            send_to_target(&target, SECRET, "EventCreated", b"{}", 1_700_000_000),
+        )
+        .await;
+
+        assert_eq!(result, DeliveryResult::Response { status: 200 });
+        assert_eq!(requests.lock().unwrap().len(), 1, "pinned address not used");
+        assert!(
+            proxy_requests.lock().unwrap().is_empty(),
+            "went through the proxy"
         );
     }
 
@@ -900,6 +1041,7 @@ mod tests {
 
     #[tokio::test]
     async fn delivered_request_verifies_with_v2_signature_on_the_wire() {
+        let _guard = ENV_LOCK.lock().await;
         let (port, requests) =
             recording_server("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await;
         let target = DeliveryTarget {
