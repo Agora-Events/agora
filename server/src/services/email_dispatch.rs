@@ -177,9 +177,11 @@ pub async fn dispatch_after_payment(pool: &sqlx::PgPool, base_url: &str, ticket_
             e.description as event_description,
             e.start_time as dtstart,
             e.end_time as dtend,
-            e.id as event_id
+            e.id as event_id,
+            tt.name as tier_name
         FROM tickets t
         LEFT JOIN events e ON e.id = t.event_id
+        LEFT JOIN ticket_tiers tt ON tt.id = t.ticket_tier_id
         WHERE t.id = $1
         "#,
     )
@@ -264,7 +266,8 @@ async fn send_ticket_email_for_row<F, Fut>(
         row.event_title.as_deref().unwrap_or("Event"),
         &row.dtstart.format("%Y-%m-%d %H:%M UTC").to_string(),
         row.event_location.as_deref().unwrap_or("Venue TBA"),
-        "General",
+        // Same fallback as GET /tickets/:id/pdf: only when the tier row is missing.
+        row.tier_name.as_deref().unwrap_or("General"),
         &crate::utils::pdf::mask_wallet(row.owner_wallet.as_deref().unwrap_or("")),
         &ticket_id.to_string(),
     );
@@ -298,6 +301,7 @@ struct DispatchRow {
     dtstart: DateTime<Utc>,
     dtend: Option<DateTime<Utc>>,
     event_id: Option<Uuid>,
+    tier_name: Option<String>,
 }
 
 #[cfg(test)]
@@ -400,7 +404,42 @@ mod tests {
             dtstart: Utc.with_ymd_and_hms(2026, 6, 1, 10, 0, 0).unwrap(),
             dtend: None,
             event_id: Some(Uuid::new_v4()),
+            tier_name: Some("VIP".to_string()),
         }
+    }
+
+    /// Run `send_ticket_email_for_row` for `row` and return the PDF it built.
+    async fn pdf_text_for(row: &DispatchRow) -> String {
+        use std::sync::{Arc, Mutex};
+        let pdf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = pdf.clone();
+        send_ticket_email_for_row(
+            row,
+            Some("fan@example.com".to_string()),
+            "https://agora.test",
+            move |payload| async move {
+                *sink.lock().unwrap() = payload.pdf_bytes;
+                Ok(())
+            },
+        )
+        .await;
+        let bytes = pdf.lock().unwrap().clone();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[tokio::test]
+    async fn test_emailed_pdf_prints_the_real_tier_name() {
+        let pdf = pdf_text_for(&test_row()).await;
+        assert!(pdf.contains("Tier: VIP"));
+        assert!(!pdf.contains("Tier: General"));
+    }
+
+    #[tokio::test]
+    async fn test_emailed_pdf_falls_back_to_general_when_tier_row_missing() {
+        let mut row = test_row();
+        row.tier_name = None;
+        let pdf = pdf_text_for(&row).await;
+        assert!(pdf.contains("Tier: General"));
     }
 
     #[tokio::test]
