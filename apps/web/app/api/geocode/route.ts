@@ -33,6 +33,79 @@ const geocodeCache = new Map<string, GeocodeResult | null>();
 
 // Maximum number of entries kept in the in-process cache to avoid unbounded growth.
 const MAX_CACHE_SIZE = 500;
+const MAX_QUERY_LENGTH = 200;
+const IP_WINDOW_MS = 60_000;
+const IP_MAX_MISSES = 10;
+const GLOBAL_MIN_INTERVAL_MS = 1_000;
+
+// In-memory per-IP cache-miss timestamps and global upstream throttle timestamp.
+const ipMissTimestamps = new Map<string, number[]>();
+let lastUpstreamRequestAt = 0;
+
+/** Reset in-memory cache and rate-limit state (for unit tests). */
+export function __resetGeocodeStateForTests() {
+  geocodeCache.clear();
+  ipMissTimestamps.clear();
+  lastUpstreamRequestAt = 0;
+}
+
+function getClientIp(req: NextRequest): string {
+  const forwarded = req.headers.get("x-forwarded-for");
+  if (forwarded) {
+    return forwarded.split(",")[0]?.trim() || "unknown";
+  }
+  return req.headers.get("x-real-ip")?.trim() || "unknown";
+}
+
+async function checkPerIpRateLimit(
+  ip: string,
+  now: number,
+): Promise<{ allowed: boolean; retryAfterSec: number }> {
+  const redisUrl = process.env.UPSTASH_REDIS_REST_URL;
+  const redisToken = process.env.UPSTASH_REDIS_REST_TOKEN;
+
+  if (redisUrl && redisToken) {
+    try {
+      const key = `geocode:rl:${ip}`;
+      const incrRes = await fetch(`${redisUrl}/incr/${encodeURIComponent(key)}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${redisToken}` },
+      });
+      if (incrRes.ok) {
+        const incrData = (await incrRes.json()) as { result?: number };
+        const count = Number(incrData.result ?? 0);
+        if (count === 1) {
+          await fetch(
+            `${redisUrl}/expire/${encodeURIComponent(key)}/${Math.ceil(IP_WINDOW_MS / 1000)}`,
+            {
+              method: "POST",
+              headers: { Authorization: `Bearer ${redisToken}` },
+            },
+          );
+        }
+        if (count > IP_MAX_MISSES) {
+          return { allowed: false, retryAfterSec: Math.ceil(IP_WINDOW_MS / 1000) };
+        }
+        return { allowed: true, retryAfterSec: 0 };
+      }
+    } catch {
+      // Fall back to in-memory limiter if Redis is unreachable.
+    }
+  }
+
+  const windowStart = now - IP_WINDOW_MS;
+  const recent = (ipMissTimestamps.get(ip) ?? []).filter((ts) => ts > windowStart);
+  if (recent.length >= IP_MAX_MISSES) {
+    const oldest = recent[0];
+    const retryAfterSec = Math.max(1, Math.ceil((oldest + IP_WINDOW_MS - now) / 1000));
+    ipMissTimestamps.set(ip, recent);
+    return { allowed: false, retryAfterSec };
+  }
+
+  recent.push(now);
+  ipMissTimestamps.set(ip, recent);
+  return { allowed: true, retryAfterSec: 0 };
+}
 
 export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
@@ -41,6 +114,13 @@ export async function GET(req: NextRequest) {
   if (!location) {
     return NextResponse.json(
       { error: "Missing required query parameter: location" },
+      { status: 400 },
+    );
+  }
+
+  if (location.length > MAX_QUERY_LENGTH) {
+    return NextResponse.json(
+      { error: `Location query exceeds maximum length of ${MAX_QUERY_LENGTH} characters` },
       { status: 400 },
     );
   }
@@ -71,7 +151,36 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  // ── 2. Upstream Nominatim request ────────────────────────────────────────
+  // ── 2. Rate limiting (cache misses only) ─────────────────────────────────
+  const now = Date.now();
+  const clientIp = getClientIp(req);
+  const ipLimit = await checkPerIpRateLimit(clientIp, now);
+  if (!ipLimit.allowed) {
+    return NextResponse.json(
+      { error: "Rate limit exceeded. Please try again later." },
+      {
+        status: 429,
+        headers: {
+          "Retry-After": String(ipLimit.retryAfterSec),
+        },
+      },
+    );
+  }
+
+  if (lastUpstreamRequestAt > 0 && now - lastUpstreamRequestAt < GLOBAL_MIN_INTERVAL_MS) {
+    return NextResponse.json(
+      { error: "Geocoding service is busy. Please retry shortly." },
+      {
+        status: 429,
+        headers: {
+          "Retry-After": "1",
+        },
+      },
+    );
+  }
+  lastUpstreamRequestAt = now;
+
+  // ── 3. Upstream Nominatim request ────────────────────────────────────────
   try {
     const nominatimUrl = new URL("https://nominatim.openstreetmap.org/search");
     nominatimUrl.searchParams.set("format", "json");
