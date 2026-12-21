@@ -7,16 +7,19 @@
  * are rejected by the API; expired offers are surfaced with a distinct label.
  * Notification preferences are respected — the app does not register push
  * tokens here; that is handled by the seller notification hook.
+ *
+ * Issue #1902: saved events persist locally and sync across signed-in devices
+ * through the authenticated saved-events API.
  */
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import { View, Text, StyleSheet, ScrollView, ActivityIndicator } from 'react-native';
 import { useLocalSearchParams, useRouter, useFocusEffect } from 'expo-router';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import Colors from '@/constants/Colors';
 import Button from '@/components/ui/Button';
 import LikeableBanner from '@/components/LikeableBanner';
 import { useAuth } from '@/hooks/useAuth';
 import { useLiveTicketInventory } from '@/hooks/useLiveTicketInventory';
+import { useSavedEvent } from '@/hooks/useSavedEvents';
 import { getTiersForEvent, totalRemaining } from '@/lib/ticketTiers';
 import {
   fetchWaitlistEntry,
@@ -27,8 +30,15 @@ import {
   MarketplaceApiError,
 } from '@/services/marketplaceApi';
 
-/** AsyncStorage key for an event's liked/saved status (issue #1552). */
-const likedStorageKey = (eventId: string) => `agora.event.liked.${eventId}`;
+/**
+ * Validates if the provided string is a valid UUID
+ * Accepts UUIDs in standard format: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+ */
+function isValidUUID(id: string | string[]): boolean {
+  const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  const eventId = Array.isArray(id) ? id[0] : id;
+  return uuidRegex.test(eventId || '');
+}
 
 function waitlistLabel(status: WaitlistStatus, position: number | null): string {
   switch (status) {
@@ -48,6 +58,8 @@ export default function EventDetailsScreen() {
   const router = useRouter();
   const { token } = useAuth();
 
+  const validEventId = isValidUUID(id);
+
   const getEventTitle = (eventId: string) => {
     switch (eventId) {
       case '1': return 'Stellar Meridian 2026';
@@ -57,8 +69,8 @@ export default function EventDetailsScreen() {
     }
   };
 
-  const title = getEventTitle(id as string);
-  const eventId = (id as string) ?? '1';
+  const eventId = Array.isArray(id) ? (id[0] ?? '') : (id ?? '');
+  const title = getEventTitle(eventId);
 
   const baseTiers = useMemo(() => getTiersForEvent(eventId), [eventId]);
   const { tiers, isLive } = useLiveTicketInventory({
@@ -70,22 +82,18 @@ export default function EventDetailsScreen() {
   const remaining = totalRemaining(tiers);
   const isSoldOut = remaining === 0;
 
-  const [liked, setLiked] = useState(false);
-
-  useEffect(() => {
-    let isMounted = true;
-    AsyncStorage.getItem(likedStorageKey(eventId))
-      .then((value: string | null) => { if (isMounted) setLiked(value === 'true'); })
-      .catch(() => {});
-    return () => { isMounted = false; };
-  }, [eventId]);
+  const {
+    saved: liked,
+    setSaved: setLiked,
+    syncing: savedSyncing,
+    error: savedError,
+  } = useSavedEvent(eventId);
 
   const handleLikeChange = useCallback(
     (next: boolean) => {
-      setLiked(next);
-      AsyncStorage.setItem(likedStorageKey(eventId), next ? 'true' : 'false').catch(() => {});
+      void setLiked(next);
     },
-    [eventId]
+    [setLiked]
   );
 
   // ── Waitlist state — Issue #1920 ──────────────────────────────────────────
@@ -94,7 +102,7 @@ export default function EventDetailsScreen() {
   const [waitlistError, setWaitlistError] = useState<string | null>(null);
 
   const loadWaitlist = useCallback(async () => {
-    if (!token) return;
+    if (!token || !validEventId) return;
     try {
       const entry = await fetchWaitlistEntry(eventId);
       setWaitlistEntry(entry);
@@ -105,7 +113,7 @@ export default function EventDetailsScreen() {
         err instanceof Error ? err.message : 'Could not load waitlist status.'
       );
     }
-  }, [eventId, token]);
+  }, [eventId, token, validEventId]);
 
   // Reload waitlist status each time the screen comes into focus (e.g. after
   // returning from checkout where an offer may have been completed).
@@ -152,6 +160,12 @@ export default function EventDetailsScreen() {
 
   const waitlistStatus: WaitlistStatus = waitlistEntry?.status ?? 'none';
 
+  if (!validEventId) {
+    console.warn('Invalid event ID format:', id);
+    // Return null to show the +not-found route
+    return null;
+  }
+
   return (
     <ScrollView style={styles.container} contentContainerStyle={styles.content}>
       <LikeableBanner
@@ -166,6 +180,20 @@ export default function EventDetailsScreen() {
       <View style={styles.detailsContainer}>
         <Text style={styles.title}>{title}</Text>
         <Text style={styles.price}>150 XLM</Text>
+        {savedSyncing ? (
+          <Text testID="saved-sync-status" style={styles.savedSyncStatus}>
+            Syncing saved events…
+          </Text>
+        ) : null}
+        {savedError ? (
+          <Text
+            testID="saved-sync-error"
+            style={styles.savedSyncError}
+            accessibilityRole="alert"
+          >
+            Saved on this device. Sync failed: {savedError}
+          </Text>
+        ) : null}
 
         {remaining !== undefined ? (
           <Text testID="event-remaining-tickets" style={styles.availability}>
@@ -198,7 +226,7 @@ export default function EventDetailsScreen() {
           onPress={() => {
             router.push({
               pathname: '/checkout',
-              params: { eventId: id, eventTitle: title }
+              params: { eventId: eventId, eventTitle: title }
             });
           }}
           style={styles.actionButton}
@@ -319,6 +347,16 @@ const styles = StyleSheet.create({
     fontSize: 14,
     color: Colors.secondaryText,
     lineHeight: 20,
+  },
+  savedSyncStatus: {
+    fontSize: 12,
+    color: Colors.secondaryText,
+    marginBottom: 8,
+  },
+  savedSyncError: {
+    fontSize: 12,
+    color: '#FF9500',
+    marginBottom: 8,
   },
   availability: {
     fontSize: 13,

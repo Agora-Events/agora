@@ -69,9 +69,26 @@ function formatTicketStatus(status: string): string {
   return status ? status[0].toUpperCase() + status.slice(1).toLowerCase() : 'Unknown';
 }
 
+/**
+ * Validates if the provided string is a valid UUID
+ * Accepts UUIDs in standard format: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+ */
+function isValidUUID(id: string | string[]): boolean {
+  const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  const idValue = Array.isArray(id) ? id[0] : id;
+  return uuidRegex.test(idValue || '');
+}
+
 export default function TicketDetailsScreen() {
   const { id } = useLocalSearchParams<{ id?: string }>();
   const ticketId = typeof id === 'string' ? id : undefined;
+
+  // Validate ticket ID format
+  if (!isValidUUID(id)) {
+    console.warn('Invalid ticket ID format:', id);
+    // Return null to show the +not-found route
+    return null;
+  }
 
   const [ticketStatus, setTicketStatus] = useState('Active');
   const [ticket, setTicket] = useState<TicketDetails | null>(null);
