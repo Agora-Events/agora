@@ -73,7 +73,6 @@ pub async fn send_ticket_email_with_retry(payload: TicketEmailPayload) -> Result
             Ok(()) => {
                 tracing::info!(
                     ticket_id = %payload.ticket_id,
-                    to = %payload.to_email,
                     attempt,
                     "Ticket email delivered"
                 );
@@ -113,7 +112,7 @@ async fn send_ticket_email(payload: &TicketEmailPayload) -> Result<(), String> {
             return Err("email provider not configured".to_string());
         }
         tracing::warn!(
-            to = %payload.to_email,
+            ticket_id = %payload.ticket_id,
             event = %payload.event_title,
             pdf_size = payload.pdf_bytes.len(),
             "[stub] Would send email with PDF + ICS"
