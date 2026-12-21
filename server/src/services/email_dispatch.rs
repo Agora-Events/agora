@@ -199,8 +199,64 @@ pub async fn dispatch_after_payment(pool: &sqlx::PgPool, base_url: &str, ticket_
         }
     };
 
-    // Resolve recipient email – in real system we'd join users table; fallback to wallet-derived placeholder
-    let to_email = format!("{}@placeholder.agora.events", row.owner_wallet.as_deref().unwrap_or("attendee"));
+    // Resolve the attendee's real address from the user linked to the ticket owner.
+    let to_email = match row.owner_wallet.as_deref() {
+        Some(wallet) => match lookup_attendee_email(pool, wallet).await {
+            Ok(email) => email,
+            Err(e) => {
+                tracing::error!("dispatch_after_payment: email lookup failed {:?}", e);
+                return;
+            }
+        },
+        None => None,
+    };
+
+    send_ticket_email_for_row(&row, to_email, base_url, send_ticket_email_with_retry).await;
+
+    let elapsed = start.elapsed();
+    if elapsed > std::time::Duration::from_secs(30) {
+        tracing::warn!("Email dispatch exceeded 30s SLA: {:?}", elapsed);
+    }
+}
+
+/// Email stored for the user whose wallet is `wallet`, if any. Blank values
+/// count as "no email on file".
+async fn lookup_attendee_email(
+    pool: &sqlx::PgPool,
+    wallet: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    let email =
+        sqlx::query_scalar::<_, String>("SELECT email FROM users WHERE wallet_address = $1")
+            .bind(wallet)
+            .fetch_optional(pool)
+            .await?;
+    Ok(email
+        .map(|e| e.trim().to_string())
+        .filter(|e| !e.is_empty()))
+}
+
+/// Build the PDF + email payload for `row` and hand it to `send`.
+///
+/// With no email on file nothing is built or sent: we log at info and return,
+/// rather than inventing an address.
+async fn send_ticket_email_for_row<F, Fut>(
+    row: &DispatchRow,
+    to_email: Option<String>,
+    base_url: &str,
+    send: F,
+) where
+    F: FnOnce(TicketEmailPayload) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let ticket_id = row.ticket_id;
+    let Some(to_email) = to_email else {
+        tracing::info!(
+            ticket_id = %ticket_id,
+            "No email on file for ticket owner, skipping ticket email"
+        );
+        return;
+    };
+
     let dtend = row.dtend.unwrap_or(row.dtstart + chrono::Duration::hours(2));
 
     // Generate PDF (reuse pdf util)
@@ -226,13 +282,8 @@ pub async fn dispatch_after_payment(pool: &sqlx::PgPool, base_url: &str, ticket_
         pdf_bytes,
     };
 
-    if let Err(e) = send_ticket_email_with_retry(payload).await {
+    if let Err(e) = send(payload).await {
         tracing::error!("Failed to deliver ticket email after retries: {}", e);
-    }
-
-    let elapsed = start.elapsed();
-    if elapsed > std::time::Duration::from_secs(30) {
-        tracing::warn!("Email dispatch exceeded 30s SLA: {:?}", elapsed);
     }
 }
 
@@ -336,6 +387,65 @@ mod tests {
         payload.event_link = None;
         let ics = build_ics(&payload);
         assert!(!ics.contains("/events/"));
+    }
+
+    fn test_row() -> DispatchRow {
+        DispatchRow {
+            ticket_id: Uuid::new_v4(),
+            owner_wallet: Some("GOWNERWALLET".to_string()),
+            buyer_wallet: Some("GBUYERWALLET".to_string()),
+            event_title: Some("Concert".to_string()),
+            event_location: Some("Lagos".to_string()),
+            event_description: None,
+            dtstart: Utc.with_ymd_and_hms(2026, 6, 1, 10, 0, 0).unwrap(),
+            dtend: None,
+            event_id: Some(Uuid::new_v4()),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_sends_to_stored_email() {
+        use std::sync::{Arc, Mutex};
+        let sent: Arc<Mutex<Vec<TicketEmailPayload>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = sent.clone();
+
+        send_ticket_email_for_row(
+            &test_row(),
+            Some("fan@example.com".to_string()),
+            "https://agora.test",
+            move |payload| async move {
+                sink.lock().unwrap().push(payload);
+                Ok(())
+            },
+        )
+        .await;
+
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].to_email, "fan@example.com");
+        assert_eq!(sent[0].attendee_wallet, "GOWNERWALLET");
+        assert!(sent[0].pdf_bytes.starts_with(b"%PDF-1.4"));
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_skips_provider_when_no_email_on_file() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+
+        send_ticket_email_for_row(
+            &test_row(),
+            None,
+            "https://agora.test",
+            move |_| async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
