@@ -13,12 +13,12 @@ describe('apiUrl', () => {
 
   it('joins the default base URL, /api/v1, and a leading-slash path', async () => {
     const { apiUrl } = await import('../api');
-    expect(apiUrl('/profile/tickets')).toBe('http://localhost:8080/api/v1/profile/tickets');
+    expect(apiUrl('/profile/tickets')).toBe('http://localhost:3001/api/v1/profile/tickets');
   });
 
   it('joins the default base URL, /api/v1, and a path with no leading slash', async () => {
     const { apiUrl } = await import('../api');
-    expect(apiUrl('profile/tickets')).toBe('http://localhost:8080/api/v1/profile/tickets');
+    expect(apiUrl('profile/tickets')).toBe('http://localhost:3001/api/v1/profile/tickets');
   });
 
   it('does not duplicate /api/v1 when EXPO_PUBLIC_API_URL has a trailing slash', async () => {
