@@ -3,13 +3,16 @@ import { ThemeProvider as NavThemeProvider, DarkTheme, DefaultTheme } from '@rea
 import { useFonts } from 'expo-font';
 import { Stack, useRouter, useSegments } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
+import * as Linking from 'expo-linking';
 import 'react-native-reanimated';
 
 import { ThemeProvider, useThemeContext } from '@/context/ThemeContext';
 import { useAuth } from '@/hooks/useAuth';
+import { useSavedEventsSync } from '@/hooks/useSavedEvents';
 import ErrorBoundary from '@/components/ui/ErrorBoundary';
 import AppStatusBar from '@/components/ui/AppStatusBar';
 import { Colors } from '@/constants/Colors';
+import OfflineFallbackScreen from '@/components/OfflineFallbackScreen';
 
 // Prevent the splash screen from auto-hiding before asset loading is complete.
 SplashScreen.preventAutoHideAsync();
@@ -38,8 +41,73 @@ function useAgoraNavTheme() {
   }, [colorScheme]);
 }
 
+/**
+ * Extract event ID from various URL patterns
+ * Supports:
+ * - Mobile: /event/:uuid
+ * - Web: /events/:uuid
+ * - App links: https://agora.events/events/:uuid
+ * - Universal links: https://yourdomain.com/events/:uuid
+ */
+function getEventIdFromUrl(url: string): string | null {
+  try {
+    const urlObj = new URL(url);
+    const pathParts = urlObj.pathname.split('/').filter(Boolean);
+    
+    // Find the event ID (UUID format) in the path
+    const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+    
+    for (let i = 0; i < pathParts.length; i++) {
+      if (pathParts[i] === 'event' && pathParts[i + 1] && uuidRegex.test(pathParts[i + 1])) {
+        return pathParts[i + 1];
+      }
+      if (pathParts[i] === 'events' && pathParts[i + 1] && uuidRegex.test(pathParts[i + 1])) {
+        return pathParts[i + 1];
+      }
+    }
+    
+    return null;
+  } catch (error) {
+    console.error('Error parsing URL:', error);
+    return null;
+  }
+}
+
+/**
+ * Extract ticket ID from various URL patterns
+ * Supports:
+ * - /ticket/:uuid
+ * - /tickets/:uuid
+ * - https://agora.events/tickets/:uuid
+ * - https://agora.events/ticket/:uuid
+ */
+function getTicketIdFromUrl(url: string): string | null {
+  try {
+    const urlObj = new URL(url);
+    const pathParts = urlObj.pathname.split('/').filter(Boolean);
+    
+    // Find the ticket ID (UUID format) in the path
+    const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+    
+    for (let i = 0; i < pathParts.length; i++) {
+      if (pathParts[i] === 'ticket' && pathParts[i + 1] && uuidRegex.test(pathParts[i + 1])) {
+        return pathParts[i + 1];
+      }
+      if (pathParts[i] === 'tickets' && pathParts[i + 1] && uuidRegex.test(pathParts[i + 1])) {
+        return pathParts[i + 1];
+      }
+    }
+    
+    return null;
+  } catch (error) {
+    console.error('Error parsing ticket URL:', error);
+    return null;
+  }
+}
+
 function AppNavigation() {
-  const { isAuthenticated } = useAuth();
+  const { isAuthenticated, redirectPath, setRedirectPath, clearRedirectPath } = useAuth();
+  useSavedEventsSync();
   const segments = useSegments();
   const router = useRouter();
   const navTheme = useAgoraNavTheme();
@@ -49,11 +117,56 @@ function AppNavigation() {
     const inAuthGroup = segments[0] === 'auth';
 
     if (!isAuthenticated && !inAuthGroup) {
+      // If we have a redirect path, save it for after login
+      const currentPath = router.asRouter?.asPath || '/(tabs)/discover';
+      if (!currentPath.startsWith('/auth')) {
+        setRedirectPath(currentPath);
+      }
       router.replace('/auth');
     } else if (isAuthenticated && inAuthGroup) {
-      router.replace('/(tabs)/discover');
+      // Clear the redirect path after successful login
+      const pathToRedirect = redirectPath || '/(tabs)/discover';
+      clearRedirectPath();
+      router.replace(pathToRedirect);
     }
-  }, [isAuthenticated, segments, router]);
+  }, [isAuthenticated, segments, router, redirectPath, setRedirectPath, clearRedirectPath]);
+
+  useEffect(() => {
+    // Handle deep links when app is opened from a link
+    const handleOpenURL = (event: { url: string }) => {
+      const ticketId = getTicketIdFromUrl(event.url);
+      const eventId = getEventIdFromUrl(event.url);
+      
+      if (ticketId) {
+        console.log('Deep link: Opening ticket', ticketId);
+        router.push(`/ticket/${ticketId}`);
+      } else if (eventId) {
+        console.log('Deep link: Opening event', eventId);
+        router.push(`/event/${eventId}`);
+      } else {
+        console.log('Deep link: No valid ID found, navigating to discover');
+        router.push('/(tabs)/discover');
+      }
+    };
+
+    // Get initial URL if app was opened via deep link
+    Linking.getInitialURL()
+      .then((url) => {
+        if (url) {
+          handleOpenURL({ url });
+        }
+      })
+      .catch((error) => {
+        console.error('Error getting initial URL:', error);
+      });
+
+    // Listen for new deep links while app is running
+    const linkingSubscription = Linking.addEventListener('url', handleOpenURL);
+
+    return () => {
+      linkingSubscription.remove();
+    };
+  }, [router]);
 
   const headerStyle = useMemo(
     () => ({
@@ -178,8 +291,27 @@ function AppNavigation() {
             headerShadowVisible: false,
           }}
         />
+        <Stack.Screen
+          name="help/document"
+          options={{
+            title: 'Policy & Help',
+            headerStyle,
+            headerTintColor,
+            headerShadowVisible: false,
+          }}
+        />
+        <Stack.Screen
+          name="settings/index"
+          options={{
+            title: 'Settings',
+            headerStyle,
+            headerTintColor,
+            headerShadowVisible: false,
+          }}
+        />
         <Stack.Screen name="+not-found" options={{ title: 'Not Found' }} />
       </Stack>
+      <OfflineFallbackScreen />
     </NavThemeProvider>
   );
 }

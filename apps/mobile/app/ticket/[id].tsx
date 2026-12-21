@@ -33,8 +33,10 @@ import {
   Alert,
   ActivityIndicator,
   TouchableOpacity,
+  Linking,
+  Platform,
 } from 'react-native';
-import { useLocalSearchParams } from 'expo-router';
+import { useLocalSearchParams, useFocusEffect } from 'expo-router';
 import Colors from '@/constants/Colors';
 import Button from '@/components/ui/Button';
 import Input from '@/components/ui/Input';
@@ -42,13 +44,57 @@ import { Keypair, Networks, TransactionBuilder, Horizon } from '@stellar/stellar
 import { StellarWalletManager } from '@/services/stellar';
 import { useBiometricAuth } from '@/hooks/useBiometricAuth';
 import { getTicketSecret } from '@/services/ticketVault';
+import { getTicket, type TicketDetails } from '@/services/paymentsApi';
 import { deriveTicketKeyPair } from '@/lib/crypto';
 import DynamicQrView from '@/components/ticket/DynamicQrView';
+import { createTicketPass, type TicketPassPlatform } from '@/services/ticketPasses';
+import {
+  fetchTransferHistory,
+  type TicketTransfer,
+  type TransferState,
+} from '@/services/ticketService';
+
+function formatTicketDate(value: string | null): string {
+  if (!value) return 'Date unavailable';
+  const date = new Date(value);
+  return Number.isNaN(date.getTime())
+    ? 'Date unavailable'
+    : date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+function formatTicketStatus(status: string): string {
+  if (status.toLowerCase() === 'unused' || status.toLowerCase() === 'active') {
+    return 'Active';
+  }
+  return status ? status[0].toUpperCase() + status.slice(1).toLowerCase() : 'Unknown';
+}
+
+/**
+ * Validates if the provided string is a valid UUID
+ * Accepts UUIDs in standard format: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+ */
+function isValidUUID(id: string | string[]): boolean {
+  const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  const idValue = Array.isArray(id) ? id[0] : id;
+  return uuidRegex.test(idValue || '');
+}
 
 export default function TicketDetailsScreen() {
-  const { id } = useLocalSearchParams();
+  const { id } = useLocalSearchParams<{ id?: string }>();
+  const ticketId = typeof id === 'string' ? id : undefined;
 
-  const [ticketStatus, setTicketStatus] = useState<'Active' | 'Transferred' | 'Listed'>('Active');
+  // Validate ticket ID format
+  if (!isValidUUID(id)) {
+    console.warn('Invalid ticket ID format:', id);
+    // Return null to show the +not-found route
+    return null;
+  }
+
+  const [ticketStatus, setTicketStatus] = useState('Active');
+  const [ticket, setTicket] = useState<TicketDetails | null>(null);
+  const [ticketLoading, setTicketLoading] = useState(true);
+  const [ticketError, setTicketError] = useState<string | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
 
   // Modals state
   const [isTransferModalOpen, setTransferModalOpen] = useState(false);
@@ -66,8 +112,80 @@ export default function TicketDetailsScreen() {
   const [vaultSecretKey, setVaultSecretKey] = useState<Uint8Array | null>(null);
   const [vaultError, setVaultError] = useState<string | null>(null);
   const [vaultLoading, setVaultLoading] = useState(false);
+  const [walletPassLoading, setWalletPassLoading] = useState(false);
+  const [walletPassError, setWalletPassError] = useState<string | null>(null);
 
   const biometric = useBiometricAuth();
+
+  // ── Transfer history state — Issue #1918 ─────────────────────────────────
+  const [transfers, setTransfers] = useState<TicketTransfer[] | null>(null);
+  const [transfersLoading, setTransfersLoading] = useState(false);
+  const [transfersUnavailable, setTransfersUnavailable] = useState(false);
+
+  const loadTransferHistory = useCallback(async () => {
+    if (!ticketId) return;
+    setTransfersLoading(true);
+    try {
+      const history = await fetchTransferHistory(ticketId);
+      // null means the endpoint is not available yet — display nothing rather
+      // than implying a transfer succeeded or erroring the whole screen.
+      if (history === null) {
+        setTransfersUnavailable(true);
+      } else {
+        setTransfers(history);
+        setTransfersUnavailable(false);
+      }
+    } catch {
+      // Network failure — leave existing state; the ticket detail is still usable.
+    } finally {
+      setTransfersLoading(false);
+    }
+  }, [ticketId]);
+
+  // Reload history each time the screen comes into focus so a just-initiated
+  // transfer appears as pending without requiring a manual refresh.
+  useFocusEffect(
+    useCallback(() => {
+      void loadTransferHistory();
+    }, [loadTransferHistory])
+  );
+
+  useEffect(() => {
+    let isCurrent = true;
+    setTicket(null);
+    setTicketError(null);
+    setTicketLoading(true);
+    setTicketStatus('Active');
+    setVaultSecretKey(null);
+
+    if (!ticketId) {
+      setTicketError('No ticket was specified.');
+      setTicketLoading(false);
+      return () => {
+        isCurrent = false;
+      };
+    }
+
+    getTicket(ticketId)
+      .then((result) => {
+        if (!isCurrent) return;
+        setTicket(result);
+        setTicketStatus(formatTicketStatus(result.status));
+      })
+      .catch((error: unknown) => {
+        if (!isCurrent) return;
+        setTicketError(
+          error instanceof Error ? error.message : 'Failed to load your ticket.'
+        );
+      })
+      .finally(() => {
+        if (isCurrent) setTicketLoading(false);
+      });
+
+    return () => {
+      isCurrent = false;
+    };
+  }, [ticketId, loadAttempt]);
 
   // Clear the in-memory key when the screen unmounts to minimise the window
   // during which the key is resident in JS heap.
@@ -77,19 +195,6 @@ export default function TicketDetailsScreen() {
     };
   }, []);
 
-  // MOCK Ticket Details (consistent with `tickets.tsx` style)
-  // TODO: Replace with real ticket lookup once the ticket store is wired up.
-  const ticket = {
-    id: id || 'T-1004',
-    eventTitle: 'Stellar Meridian 2026',
-    date: 'Oct 15, 2026',
-    seat: 'General Admission',
-    txHash: '0x3f...b82d',
-    // paymentId corresponds to the payment ID used when the ticket was purchased.
-    // In production this comes from the ticket store / on-chain lookup.
-    paymentId: String(id || 'T-1004'),
-  };
-
   /**
    * Gate: authenticate with biometrics, then read the vault.
    *
@@ -97,6 +202,7 @@ export default function TicketDetailsScreen() {
    * on mount — we require explicit user intent before prompting biometrics.
    */
   const handleShowQr = useCallback(async () => {
+    if (!ticket) return;
     if (biometric.state === 'unavailable') {
       // Already shown the banner — no point prompting again.
       return;
@@ -137,7 +243,7 @@ export default function TicketDetailsScreen() {
     } finally {
       setVaultLoading(false);
     }
-  }, [biometric, ticket.paymentId]);
+  }, [biometric, ticket]);
 
   /** Hide the QR and clear the in-memory key. */
   const handleHideQr = useCallback(() => {
@@ -145,11 +251,37 @@ export default function TicketDetailsScreen() {
     biometric.reset();
   }, [biometric]);
 
+  const handleAddToWallet = async () => {
+    if (!ticket) return;
+    if (Platform.OS !== 'ios' && Platform.OS !== 'android') {
+      setWalletPassError(
+        'Wallet passes are available in the iOS or Android app. You can still show your entry QR code here.'
+      );
+      return;
+    }
+
+    setWalletPassError(null);
+    setWalletPassLoading(true);
+    try {
+      const platform: TicketPassPlatform = Platform.OS === 'ios' ? 'apple' : 'google';
+      const saveUrl = await createTicketPass(ticket.id, platform);
+      await Linking.openURL(saveUrl);
+    } catch (error) {
+      setWalletPassError(
+        error instanceof Error
+          ? error.message
+          : 'Wallet pass could not be created. Please try again.'
+      );
+    } finally {
+      setWalletPassLoading(false);
+    }
+  };
+
   const handleTransferSubmit = async () => {
     // Validate target string against Stellar public key constraints or email
     const isEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipientAddress);
     const isStellarKey = recipientAddress.startsWith('G') && recipientAddress.length === 56;
-    
+
     if (!isStellarKey && !isEmail) {
       setRecipientError('Invalid input. Must be a valid Stellar Public Key (starts with "G", 56 chars) or email.');
       return;
@@ -163,13 +295,13 @@ export default function TicketDetailsScreen() {
       if (!secretKey) {
         throw new Error('No local Stellar wallet found.');
       }
-      
+
       const keypair = Keypair.fromSecret(secretKey);
       const server = new Horizon.Server('https://horizon-testnet.stellar.org');
-      
+
       const account = await server.loadAccount(keypair.publicKey());
       const fee = await server.fetchBaseFee();
-      
+
       // Mocking the contract call to `ticket_payment` / `transfer_ticket`
       const tx = new TransactionBuilder(account, {
         fee: fee.toString(),
@@ -178,13 +310,14 @@ export default function TicketDetailsScreen() {
         .addMemo({ type: 'text', value: 'transfer_ticket' } as any)
         .setTimeout(30)
         .build();
-        
+
       tx.sign(keypair);
       await server.submitTransaction(tx);
-      
+
       setTicketStatus('Transferred');
       setTransferModalOpen(false);
       Alert.alert('Success', 'Ticket successfully transferred!');
+      void loadTransferHistory();
     } catch (error: any) {
       Alert.alert('Transfer Failed', error?.message || 'Unknown error occurred.');
     } finally {
@@ -206,13 +339,13 @@ export default function TicketDetailsScreen() {
       if (!secretKey) {
         throw new Error('No local Stellar wallet found.');
       }
-      
+
       const keypair = Keypair.fromSecret(secretKey);
       const server = new Horizon.Server('https://horizon-testnet.stellar.org');
-      
+
       const account = await server.loadAccount(keypair.publicKey());
       const fee = await server.fetchBaseFee();
-      
+
       // Mocking the contract call to `ticket_payment` escrow listing
       const tx = new TransactionBuilder(account, {
         fee: fee.toString(),
@@ -221,10 +354,10 @@ export default function TicketDetailsScreen() {
         .addMemo({ type: 'text', value: `list_ticket:${priceNum}` } as any)
         .setTimeout(30)
         .build();
-        
+
       tx.sign(keypair);
       await server.submitTransaction(tx);
-      
+
       setTicketStatus('Listed');
       setSellModalOpen(false);
       Alert.alert('Success', 'Ticket successfully listed for secondary sale!');
@@ -235,29 +368,62 @@ export default function TicketDetailsScreen() {
     }
   };
 
+  if (ticketLoading) {
+    return (
+      <View style={[styles.container, styles.lookupState]}>
+        <ActivityIndicator size="large" color={Colors.primaryYellow} />
+        <Text style={styles.lookupText}>Loading ticket…</Text>
+      </View>
+    );
+  }
+
+  if (ticketError || !ticket) {
+    return (
+      <View style={[styles.container, styles.lookupState]}>
+        <Text style={styles.lookupError}>{ticketError ?? 'Ticket not found.'}</Text>
+        {ticketId && (
+          <Button
+            title="Try Again"
+            onPress={() => setLoadAttempt((attempt) => attempt + 1)}
+            style={styles.actionButton}
+          />
+        )}
+      </View>
+    );
+  }
+
   return (
     <ScrollView style={styles.container} contentContainerStyle={styles.content}>
       <Text style={styles.header}>Ticket Details</Text>
-      
+
       <View style={styles.ticketCard}>
         <View style={styles.ticketHeader}>
           <Text style={styles.ticketId}>{ticket.id}</Text>
-          <Text style={styles.statusBadge}>{ticketStatus}</Text>
+          <Text
+            style={styles.statusBadge}
+            accessible={true}
+            accessibilityRole="text"
+            accessibilityLabel={`Ticket status: ${ticketStatus}`}
+          >
+            {ticketStatus}
+          </Text>
         </View>
-        <Text style={styles.eventTitle}>{ticket.eventTitle}</Text>
+        <Text style={styles.eventTitle}>
+          {ticket.eventTitle ?? 'Event details unavailable'}
+        </Text>
         <View style={styles.detailsRow}>
           <View>
             <Text style={styles.label}>Date</Text>
-            <Text style={styles.value}>{ticket.date}</Text>
+            <Text style={styles.value}>{formatTicketDate(ticket.eventStartTime)}</Text>
           </View>
           <View>
             <Text style={styles.label}>Section/Seat</Text>
-            <Text style={styles.value}>{ticket.seat}</Text>
+            <Text style={styles.value}>{ticket.ticketTierName ?? 'Ticket tier unavailable'}</Text>
           </View>
         </View>
         <View style={styles.txContainer}>
           <Text style={styles.txLabel}>Transaction Hash</Text>
-          <Text style={styles.txValue}>{ticket.txHash}</Text>
+          <Text style={styles.txValue}>Unavailable</Text>
         </View>
       </View>
 
@@ -281,7 +447,13 @@ export default function TicketDetailsScreen() {
             <Text style={styles.errorText}>
               {biometric.errorMessage ?? 'Authentication failed. Please try again.'}
             </Text>
-            <TouchableOpacity onPress={handleShowQr} style={styles.retryButton}>
+            <TouchableOpacity
+              onPress={handleShowQr}
+              style={styles.retryButton}
+              accessibilityRole="button"
+              accessibilityLabel="Try Again"
+              accessibilityHint="Retries biometric authentication to display your ticket QR code"
+            >
               <Text style={styles.retryButtonText}>Try Again</Text>
             </TouchableOpacity>
           </View>
@@ -297,7 +469,7 @@ export default function TicketDetailsScreen() {
         {/* Loading */}
         {vaultLoading && (
           <View style={styles.loadingBox}>
-            <ActivityIndicator size="large" color={Colors.primaryYellow} />
+            <ActivityIndicator size="large" color={Colors.primaryYellow} accessible={false} />
             <Text style={styles.loadingText}>Verifying…</Text>
           </View>
         )}
@@ -309,7 +481,13 @@ export default function TicketDetailsScreen() {
               ticketId={ticket.paymentId}
               secretKey={vaultSecretKey}
             />
-            <TouchableOpacity onPress={handleHideQr} style={styles.hideButton}>
+            <TouchableOpacity
+              onPress={handleHideQr}
+              style={styles.hideButton}
+              accessibilityRole="button"
+              accessibilityLabel="Hide QR Code"
+              accessibilityHint="Hides the entry QR code and locks the vault"
+            >
               <Text style={styles.hideButtonText}>Hide QR</Text>
             </TouchableOpacity>
           </>
@@ -320,24 +498,112 @@ export default function TicketDetailsScreen() {
           <Button
             title="Show Ticket QR"
             onPress={handleShowQr}
+            accessibilityRole="button"
+            accessibilityLabel="Show Ticket QR"
+            accessibilityHint="Prompts for biometric authentication to display your ticket entry QR code"
+            accessibilityState={{ disabled: vaultLoading }}
             style={styles.actionButton}
           />
         )}
       </View>
 
+      <View style={styles.walletSection}>
+        <Text style={styles.sectionTitle}>Device Wallet</Text>
+        {walletPassError ? (
+          <View style={styles.errorBox} accessibilityRole="alert" accessibilityLiveRegion="polite">
+            <Text style={styles.errorText}>{walletPassError}</Text>
+          </View>
+        ) : null}
+        <Button
+          testID="ticket-add-to-wallet"
+          title={
+            Platform.OS === 'ios'
+              ? 'Add to Apple Wallet'
+              : Platform.OS === 'android'
+                ? 'Add to Google Wallet'
+                : 'Add to Device Wallet'
+          }
+          onPress={handleAddToWallet}
+          loading={walletPassLoading}
+          disabled={walletPassLoading}
+          accessibilityRole="button"
+          accessibilityHint="Requests a secure wallet pass for this ticket"
+          accessibilityState={{ disabled: walletPassLoading }}
+          style={styles.actionButton}
+        />
+        <Text style={styles.walletFallback}>
+          If wallet passes are unavailable, use the entry QR code above.
+        </Text>
+      </View>
+
       <View style={styles.actionsContainer}>
-        <Button 
-          title="Transfer Ticket" 
-          onPress={() => setTransferModalOpen(true)} 
+        <Button
+          title="Transfer Ticket"
+          onPress={() => setTransferModalOpen(true)}
           disabled={ticketStatus !== 'Active'}
+          accessibilityRole="button"
+          accessibilityLabel="Transfer Ticket"
+          accessibilityHint="Opens dialog to transfer this ticket to another recipient"
+          accessibilityState={{ disabled: ticketStatus !== 'Active' }}
           style={styles.actionButton}
         />
-        <Button 
-          title="Sell Ticket" 
-          onPress={() => setSellModalOpen(true)} 
+        <Button
+          title="Sell Ticket"
+          onPress={() => setSellModalOpen(true)}
           disabled={ticketStatus !== 'Active'}
+          accessibilityRole="button"
+          accessibilityLabel="Sell Ticket"
+          accessibilityHint="Opens dialog to list this ticket for secondary resale"
+          accessibilityState={{ disabled: ticketStatus !== 'Active' }}
           style={styles.actionButton}
         />
+      </View>
+
+      {/* ── Transfer history — Issue #1918 ──────────────────────────────── */}
+      <View style={styles.transferSection}>
+        <Text style={styles.sectionTitle}>Transfer History</Text>
+        {transfersLoading ? (
+          <ActivityIndicator size="small" color={Colors.primaryYellow} accessible={false} />
+        ) : transfersUnavailable ? (
+          <Text style={styles.transferUnavailable}>
+            Transfer history is not available for this ticket yet.
+          </Text>
+        ) : !transfers || transfers.length === 0 ? (
+          <Text style={styles.transferEmpty}>No transfers on record.</Text>
+        ) : (
+          transfers.map((transfer) => (
+            <View key={transfer.id} style={styles.transferRow}>
+              <View style={styles.transferRowBody}>
+                <Text style={styles.transferRecipient} numberOfLines={1}>
+                  To: {transfer.recipient || 'Unknown recipient'}
+                </Text>
+                {transfer.initiatedAt ? (
+                  <Text style={styles.transferDate}>
+                    Initiated: {new Date(transfer.initiatedAt).toLocaleString()}
+                  </Text>
+                ) : null}
+                {transfer.completedAt ? (
+                  <Text style={styles.transferDate}>
+                    Completed: {new Date(transfer.completedAt).toLocaleString()}
+                  </Text>
+                ) : null}
+              </View>
+              <View style={[
+                styles.transferStateBadge,
+                transfer.state === 'completed' && styles.transferStateCompleted,
+                transfer.state === 'rejected' && styles.transferStateRejected,
+              ]}>
+                <Text style={styles.transferStateText}>
+                  {transfer.state === 'completed'
+                    ? 'Completed'
+                    : transfer.state === 'rejected'
+                    ? 'Rejected'
+                    : 'Pending'}
+                </Text>
+              </View>
+            </View>
+          ))
+        )}
       </View>
 
       {/* Transfer Modal */}
@@ -352,19 +618,38 @@ export default function TicketDetailsScreen() {
               onChangeText={setRecipientAddress}
               error={recipientError}
               autoCapitalize="none"
+              accessibilityLabel="Recipient Stellar Public Key or Email"
+              accessibilityHint="Enter the 56-character Stellar public key starting with G or recipient email address"
             />
-            <View style={styles.warningBox}>
+            <View style={styles.warningBox} accessibilityRole="alert">
               <Text style={styles.warningText}>
                 Estimated Gas Fee: ~0.01 USDC{'\n'}
                 Secondary Transfer Fee: 2.50 USDC
               </Text>
             </View>
             {isProcessing ? (
-              <ActivityIndicator size="large" color={Colors.primaryYellow} />
+              <ActivityIndicator size="large" color={Colors.primaryYellow} accessible={false} />
             ) : (
               <View style={styles.modalActions}>
-                <Button title="Cancel" onPress={() => setTransferModalOpen(false)} style={[styles.modalButton, styles.cancelButton]} />
-                <Button title="Confirm Transfer" onPress={handleTransferSubmit} style={styles.modalButton} />
+                <Button
+                  title="Cancel"
+                  onPress={() => setTransferModalOpen(false)}
+                  accessibilityRole="button"
+                  accessibilityLabel="Cancel Transfer"
+                  accessibilityHint="Closes the transfer dialog without transferring"
+                  style={[styles.modalButton, styles.cancelButton]}
+                />
+                <Button
+                  title="Confirm Transfer"
+                  onPress={handleTransferSubmit}
+                  disabled={isProcessing}
+                  loading={isProcessing}
+                  accessibilityRole="button"
+                  accessibilityLabel="Confirm Transfer"
+                  accessibilityHint="Confirms and transfers this ticket to the specified recipient"
+                  accessibilityState={{ disabled: isProcessing }}
+                  style={styles.modalButton}
+                />
               </View>
             )}
           </View>
@@ -383,18 +668,37 @@ export default function TicketDetailsScreen() {
               value={sellPrice}
               onChangeText={setSellPrice}
               error={sellError}
+              accessibilityLabel="Listing Price in USDC"
+              accessibilityHint="Enter ticket resale price in USDC"
             />
-            <View style={styles.warningBox}>
+            <View style={styles.warningBox} accessibilityRole="alert">
               <Text style={styles.warningText}>
                 Warning: Organizers may levy contract-level secondary fees (e.g. 10% royalty) on resale transactions.
               </Text>
             </View>
             {isProcessing ? (
-              <ActivityIndicator size="large" color={Colors.primaryYellow} />
+              <ActivityIndicator size="large" color={Colors.primaryYellow} accessible={false} />
             ) : (
               <View style={styles.modalActions}>
-                <Button title="Cancel" onPress={() => setSellModalOpen(false)} style={[styles.modalButton, styles.cancelButton]} />
-                <Button title="Confirm Listing" onPress={handleSellSubmit} style={styles.modalButton} />
+                <Button
+                  title="Cancel"
+                  onPress={() => setSellModalOpen(false)}
+                  accessibilityRole="button"
+                  accessibilityLabel="Cancel Listing"
+                  accessibilityHint="Closes the listing dialog without listing ticket"
+                  style={[styles.modalButton, styles.cancelButton]}
+                />
+                <Button
+                  title="Confirm Listing"
+                  onPress={handleSellSubmit}
+                  disabled={isProcessing}
+                  loading={isProcessing}
+                  accessibilityRole="button"
+                  accessibilityLabel="Confirm Listing"
+                  accessibilityHint="Confirms and lists this ticket for sale on the secondary marketplace"
+                  accessibilityState={{ disabled: isProcessing }}
+                  style={styles.modalButton}
+                />
               </View>
             )}
           </View>
@@ -408,6 +712,21 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: Colors.darkBackground,
+  },
+  lookupState: {
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 24,
+  },
+  lookupText: {
+    color: Colors.secondaryText,
+    marginTop: 12,
+  },
+  lookupError: {
+    color: Colors.secondaryText,
+    fontSize: 16,
+    textAlign: 'center',
+    marginBottom: 20,
   },
   content: {
     padding: 16,
@@ -538,6 +857,15 @@ const styles = StyleSheet.create({
   qrSection: {
     marginBottom: 24,
   },
+  walletSection: {
+    marginBottom: 24,
+  },
+  walletFallback: {
+    color: Colors.secondaryText,
+    fontSize: 12,
+    lineHeight: 18,
+    marginTop: 2,
+  },
   sectionTitle: {
     fontSize: 16,
     fontWeight: '600',
@@ -584,5 +912,64 @@ const styles = StyleSheet.create({
     fontSize: 13,
     textDecorationLine: 'underline',
   },
+  // ── Transfer history — Issue #1918 ────────────────────────────────────────
+  transferSection: {
+    marginTop: 8,
+    marginBottom: 24,
+  },
+  transferRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#1E1E20',
+    borderRadius: 10,
+    padding: 12,
+    marginBottom: 8,
+    borderWidth: 1,
+    borderColor: '#2C2C2E',
+  },
+  transferRowBody: {
+    flex: 1,
+    marginRight: 10,
+  },
+  transferRecipient: {
+    fontSize: 13,
+    color: Colors.primaryText,
+    fontFamily: 'SpaceMono',
+    marginBottom: 3,
+  },
+  transferDate: {
+    fontSize: 11,
+    color: Colors.secondaryText,
+    marginBottom: 1,
+  },
+  transferStateBadge: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 4,
+    backgroundColor: '#FF950022',
+    borderWidth: 1,
+    borderColor: '#FF950055',
+  },
+  transferStateCompleted: {
+    backgroundColor: '#34C75922',
+    borderColor: '#34C75944',
+  },
+  transferStateRejected: {
+    backgroundColor: '#FF3B3022',
+    borderColor: '#FF3B3055',
+  },
+  transferStateText: {
+    fontSize: 10,
+    fontWeight: 'bold',
+    color: Colors.primaryText,
+  },
+  transferEmpty: {
+    fontSize: 13,
+    color: Colors.secondaryText,
+  },
+  transferUnavailable: {
+    fontSize: 13,
+    color: Colors.secondaryText,
+    fontStyle: 'italic',
+  },
 });
-

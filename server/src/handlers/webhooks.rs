@@ -1,7 +1,7 @@
 //! # Webhook Management Handlers (Issue #1339)
 //!
 //! `POST /api/v1/webhooks` — register a new endpoint (max 5 per organiser).
-//! `GET  /api/v1/webhooks?organizer_id=` — list an organiser's endpoints.
+//! `GET  /api/v1/webhooks` — list the authenticated organiser's endpoints.
 //! `DELETE /api/v1/webhooks/:id` — deactivate (soft delete) an endpoint.
 //! `POST /api/v1/webhooks/:id/rotate-secret` — replace an endpoint's signing secret.
 
@@ -15,7 +15,7 @@ use chrono::{DateTime, Utc};
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
 use crate::handlers::auth::extract_auth;
@@ -35,29 +35,74 @@ pub struct WebhookState {
     pub pool: PgPool,
 }
 
-/// Query parameters for `GET /api/v1/webhooks`.
-#[derive(Debug, Deserialize, Default, ToSchema)]
-pub struct ListWebhooksParams {
-    /// Organiser id whose endpoints should be listed.
-    pub organizer_id: Option<Uuid>,
+async fn authenticated_organizer_id(pool: &PgPool, headers: &HeaderMap) -> Result<Uuid, Response> {
+    let wallet_address = match crate::handlers::auth::extract_auth(headers) {
+        Ok(wallet_address) => wallet_address,
+        Err(error) => return Err(error.into_response()),
+    };
+
+    match sqlx::query_scalar::<_, Uuid>("SELECT id FROM organizers WHERE wallet_address = $1")
+        .bind(wallet_address)
+        .fetch_optional(pool)
+        .await
+    {
+        Ok(Some(organizer_id)) => Ok(organizer_id),
+        Ok(None) => Err(AppError::NotFound("Organizer not found".to_string()).into_response()),
+        Err(error) => Err(AppError::DatabaseError(error).into_response()),
+    }
 }
+
+/// Query parameters for `GET /api/v1/webhooks`.
+#[derive(Debug, Deserialize, Default, IntoParams, ToSchema)]
+pub struct ListWebhooksParams {}
 
 /// Response envelope for a newly created webhook endpoint.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct CreateWebhookResponse {
-    pub endpoint: WebhookEndpoint,
+    /// Registered webhook endpoint (secret not included in this field).
+    pub endpoint: WebhookEndpointView,
+    /// Secret for signing webhook deliveries. **This value cannot be retrieved later.**
+    pub secret: String,
     /// Registered endpoints remaining for this organiser.
     pub remaining_slots: usize,
+}
+
+/// Result of sending a test event to a webhook endpoint.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TestWebhookResponse {
+    pub endpoint_id: Uuid,
+    pub url: String,
+    pub event: String,
+    pub status_code: Option<u16>,
+    pub latency_ms: u64,
+    pub success: bool,
+    pub error: Option<String>,
 }
 
 /// Create a webhook endpoint for an organiser.
 ///
 /// # Endpoint
 /// POST `/api/v1/webhooks`
+#[utoipa::path(
+    post,
+    path = "/webhooks",
+    request_body = CreateWebhookRequest,
+    responses(
+        (status = 200, description = "Webhook endpoint created", body = CreateWebhookResponse),
+        (status = 400, description = "Invalid webhook configuration"),
+    ),
+    tag = "Webhooks"
+)]
 pub async fn create_webhook(
     State(state): State<WebhookState>,
+    headers: HeaderMap,
     axum::extract::Json(payload): axum::extract::Json<CreateWebhookRequest>,
 ) -> Response {
+    let organizer_id = match authenticated_organizer_id(&state.pool, &headers).await {
+        Ok(organizer_id) => organizer_id,
+        Err(response) => return response,
+    };
+
     let events = match validate_create_webhook(&payload) {
         Ok(events) => events,
         Err(message) => return AppError::ValidationError(message).into_response(),
@@ -78,7 +123,7 @@ pub async fn create_webhook(
         RETURNING *
         "#,
     )
-    .bind(payload.organizer_id)
+    .bind(organizer_id)
     .bind(payload.url.trim())
     .bind(payload.secret.trim())
     .bind(&events)
@@ -104,7 +149,7 @@ pub async fn create_webhook(
         "SELECT MAX(0, $1::bigint - COUNT(*)) FROM webhook_endpoints WHERE organizer_id = $2 AND is_active = TRUE",
     )
     .bind(MAX_WEBHOOK_ENDPOINTS_PER_ORGANIZER as i64)
-    .bind(payload.organizer_id)
+    .bind(organizer_id)
     .fetch_one(&mut *tx)
     .await
     {
@@ -121,7 +166,16 @@ pub async fn create_webhook(
 
     success(
         CreateWebhookResponse {
-            endpoint,
+            endpoint: WebhookEndpointView {
+                id: endpoint.id,
+                organizer_id: endpoint.organizer_id,
+                url: endpoint.url,
+                events: endpoint.events.clone(),
+                is_active: endpoint.is_active,
+                created_at: endpoint.created_at,
+                updated_at: endpoint.updated_at,
+            },
+            secret: endpoint.secret,
             remaining_slots: remaining,
         },
         "Webhook endpoint created",
@@ -132,16 +186,24 @@ pub async fn create_webhook(
 /// List an organiser's webhook endpoints.
 ///
 /// # Endpoint
-/// GET `/api/v1/webhooks?organizer_id=...`
-pub async fn list_webhooks(
-    State(state): State<WebhookState>,
-    Query(params): Query<ListWebhooksParams>,
-) -> Response {
-    let Some(organizer_id) = params.organizer_id else {
-        return AppError::ValidationError("organizer_id is required".to_string()).into_response();
+/// GET `/api/v1/webhooks`
+#[utoipa::path(
+    get,
+    path = "/webhooks",
+    params(ListWebhooksParams),
+    responses(
+        (status = 200, description = "Organizer webhook endpoints", body = Vec<WebhookEndpointView>),
+        (status = 401, description = "Authentication required"),
+    ),
+    tag = "Webhooks"
+)]
+pub async fn list_webhooks(State(state): State<WebhookState>, headers: HeaderMap) -> Response {
+    let organizer_id = match authenticated_organizer_id(&state.pool, &headers).await {
+        Ok(organizer_id) => organizer_id,
+        Err(response) => return response,
     };
 
-    match sqlx::query_as::<_, WebhookEndpoint>(
+    match sqlx::query_as::<_, WebhookEndpointView>(
         "SELECT * FROM webhook_endpoints WHERE organizer_id = $1 ORDER BY created_at DESC",
     )
     .bind(organizer_id)
@@ -157,14 +219,33 @@ pub async fn list_webhooks(
 ///
 /// # Endpoint
 /// DELETE `/api/v1/webhooks/:id`
+#[utoipa::path(
+    delete,
+    path = "/webhooks/{endpoint_id}",
+    params(("endpoint_id" = Uuid, Path, description = "Webhook endpoint identifier")),
+    responses(
+        (status = 200, description = "Webhook endpoint deactivated"),
+        (status = 404, description = "Webhook endpoint not found"),
+    ),
+    tag = "Webhooks"
+)]
 pub async fn delete_webhook(
     State(state): State<WebhookState>,
     Path(endpoint_id): Path<Uuid>,
+    headers: HeaderMap,
 ) -> Response {
-    match sqlx::query("UPDATE webhook_endpoints SET is_active = FALSE WHERE id = $1")
-        .bind(endpoint_id)
-        .execute(&state.pool)
-        .await
+    let organizer_id = match authenticated_organizer_id(&state.pool, &headers).await {
+        Ok(organizer_id) => organizer_id,
+        Err(response) => return response,
+    };
+
+    match sqlx::query(
+        "UPDATE webhook_endpoints SET is_active = FALSE WHERE id = $1 AND organizer_id = $2",
+    )
+    .bind(endpoint_id)
+    .bind(organizer_id)
+    .execute(&state.pool)
+    .await
     {
         Ok(result) => {
             if result.rows_affected() == 0 {
@@ -339,7 +420,6 @@ mod tests {
     #[test]
     fn validation_rejects_non_https_url() {
         let req = CreateWebhookRequest {
-            organizer_id: Uuid::new_v4(),
             url: "http://insecure.example.com/hook".to_string(),
             secret: "s3cret".to_string(),
             events: vec!["PaymentProcessed".to_string()],
@@ -350,7 +430,6 @@ mod tests {
     #[test]
     fn validation_rejects_unknown_event() {
         let req = CreateWebhookRequest {
-            organizer_id: Uuid::new_v4(),
             url: "https://example.com/hook".to_string(),
             secret: "s3cret".to_string(),
             events: vec!["RefundInitiated".to_string()],
@@ -361,7 +440,6 @@ mod tests {
     #[test]
     fn validation_deduplicates_and_normalises_events() {
         let req = CreateWebhookRequest {
-            organizer_id: Uuid::new_v4(),
             url: "https://example.com/hook".to_string(),
             secret: "s3cret".to_string(),
             events: vec![
@@ -377,11 +455,63 @@ mod tests {
     #[test]
     fn validation_rejects_empty_events() {
         let req = CreateWebhookRequest {
-            organizer_id: Uuid::new_v4(),
             url: "https://example.com/hook".to_string(),
             secret: "s3cret".to_string(),
             events: vec![],
         };
         assert!(validate_create_webhook(&req).is_err());
+    }
+
+    #[test]
+    fn test_webhook_response_serialization() {
+        let resp = TestWebhookResponse {
+            endpoint_id: Uuid::nil(),
+            url: "https://example.com/webhook".to_string(),
+            event: "Ping".to_string(),
+            status_code: Some(200),
+            latency_ms: 45,
+            success: true,
+            error: None,
+        };
+        let json = serde_json::to_value(&resp).expect("serializes");
+        assert_eq!(json["event"], "Ping");
+        assert_eq!(json["status_code"], 200);
+        assert_eq!(json["latency_ms"], 45);
+        assert_eq!(json["success"], true);
+    }
+
+    #[test]
+    fn list_webhooks_response_has_no_secret() {
+        let view = WebhookEndpointView {
+            id: Uuid::new_v4(),
+            organizer_id: Uuid::new_v4(),
+            url: "https://example.com/hook".to_string(),
+            events: vec!["PaymentProcessed".to_string()],
+            is_active: true,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        let json = serde_json::to_value(&view).expect("serializes");
+        assert!(!json.object().unwrap().contains_key("secret"));
+    }
+
+    #[test]
+    fn create_webhook_response_includes_secret() {
+        let secret = "whsec_test123";
+        let resp = CreateWebhookResponse {
+            endpoint: WebhookEndpointView {
+                id: Uuid::new_v4(),
+                organizer_id: Uuid::new_v4(),
+                url: "https://example.com/hook".to_string(),
+                events: vec!["PaymentProcessed".to_string()],
+                is_active: true,
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+            },
+            secret: secret.to_string(),
+            remaining_slots: 4,
+        };
+        let json = serde_json::to_value(&resp).expect("serializes");
+        assert_eq!(json["secret"], secret);
     }
 }

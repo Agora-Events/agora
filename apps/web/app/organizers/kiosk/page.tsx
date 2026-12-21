@@ -2,37 +2,156 @@
 
 import { useAuth } from "@/hooks/useAuth";
 import { useRouter } from "next/navigation";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
 
 type ScanOutcome =
-  | {
-      type: "success";
-      attendee: string;
-      ticketTier: string;
-      reason?: never;
-    }
-  | {
-      type: "error";
-      attendee?: never;
-      ticketTier?: never;
-      reason: string;
-    };
+  | { type: "success"; attendee: string; ticketTier: string; reason?: never }
+  | { type: "error"; attendee?: never; ticketTier?: never; reason: string };
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
 
 const OVERLAY_DURATION_MS = 3000;
 const EXIT_PIN = "2639";
-const DEMO_SCANS: ScanOutcome[] = [
-  { type: "success", attendee: "Ava Thompson", ticketTier: "VIP" },
-  { type: "error", reason: "Already checked in" },
-  { type: "success", attendee: "Marcus Lee", ticketTier: "General Admission" },
-  { type: "error", reason: "Wrong event" },
-  { type: "success", attendee: "Priya Shah", ticketTier: "VIP" },
-];
+/** Milliseconds to ignore the same QR code after a successful decode. */
+const SCAN_COOLDOWN_MS = 4000;
+
+// ---------------------------------------------------------------------------
+// Helpers – payload parsing & response mapping
+// (exported so unit tests can import them without a camera or DOM)
+// ---------------------------------------------------------------------------
+
+/**
+ * Parse a raw QR string into a ticket ID and optional signed payload.
+ * Accepts two formats:
+ *   1. Plain UUID string  →  { ticketId }
+ *   2. JSON with at least `{ data: { ticket_id } }` (signed payload format)
+ */
+export function parseQrPayload(raw: string): { ticketId: string } | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  // Try JSON signed-payload format first.
+  try {
+    const obj: unknown = JSON.parse(trimmed);
+    if (
+      typeof obj === "object" &&
+      obj !== null &&
+      "data" in obj &&
+      typeof (obj as Record<string, unknown>).data === "object" &&
+      (obj as Record<string, unknown>).data !== null
+    ) {
+      const data = (obj as Record<string, unknown>).data as Record<string, unknown>;
+      const ticketId =
+        typeof data.ticket_id === "string" ? data.ticket_id :
+        typeof data.id === "string" ? data.id :
+        null;
+      if (ticketId) return { ticketId };
+    }
+  } catch {
+    // Not JSON – fall through to UUID check.
+  }
+
+  // Accept a bare UUID (8-4-4-4-12).
+  const UUID_RE =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  if (UUID_RE.test(trimmed)) return { ticketId: trimmed };
+
+  return null;
+}
+
+/** HTTP status / body from `POST /api/v1/tickets/:id/scan` → overlay outcome. */
+export function mapScanResponse(
+  httpStatus: number,
+  body: Record<string, unknown> | null,
+): ScanOutcome {
+  if (httpStatus === 200 || httpStatus === 201) {
+    const data = body?.data as Record<string, unknown> | undefined;
+    const attendee =
+      typeof data?.wallet_address === "string"
+        ? data.wallet_address
+        : typeof data?.owner_wallet === "string"
+          ? data.owner_wallet
+          : "Guest";
+    const ticketTier =
+      typeof data?.ticket_tier === "string"
+        ? data.ticket_tier
+        : typeof data?.tier_name === "string"
+          ? data.tier_name
+          : "General Admission";
+    return { type: "success", attendee, ticketTier };
+  }
+
+  if (httpStatus === 409) {
+    return { type: "error", reason: "Already checked in" };
+  }
+  if (httpStatus === 403) {
+    return { type: "error", reason: "Revoked / not authorised" };
+  }
+  if (httpStatus === 404) {
+    return { type: "error", reason: "Ticket not found" };
+  }
+  return { type: "error", reason: "Invalid ticket" };
+}
+
+// ---------------------------------------------------------------------------
+// BarcodeDetector feature detection
+// ---------------------------------------------------------------------------
+
+type BarcodeDet = {
+  detect(source: HTMLVideoElement | HTMLCanvasElement | ImageBitmap): Promise<{ rawValue: string }[]>;
+};
+type BarcodeDetectorCtor = { new(opts: { formats: string[] }): BarcodeDet };
+
+function tryCreateBarcodeDetector(): BarcodeDet | null {
+  if (typeof window === "undefined") return null;
+  const G = window as unknown as Record<string, unknown>;
+  if (typeof G.BarcodeDetector === "function") {
+    try {
+      return new (G.BarcodeDetector as BarcodeDetectorCtor)({ formats: ["qr_code"] });
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// jsQR lazy loader (canvas fallback)
+// ---------------------------------------------------------------------------
+
+type JsQrFn = (data: Uint8ClampedArray, w: number, h: number) => { data: string } | null;
+let jsQrCache: JsQrFn | null | undefined;
+
+async function getJsQr(): Promise<JsQrFn | null> {
+  if (jsQrCache !== undefined) return jsQrCache;
+  try {
+    const mod = await import("jsqr" as never) as { default?: JsQrFn } | JsQrFn;
+    jsQrCache = (typeof mod === "function" ? mod : (mod as { default?: JsQrFn }).default) ?? null;
+  } catch {
+    jsQrCache = null;
+  }
+  return jsQrCache;
+}
+
+// ---------------------------------------------------------------------------
+// Component
+// ---------------------------------------------------------------------------
 
 export default function OrganizerKioskPage() {
   const router = useRouter();
   const { isAuthenticated, isLoading } = useAuth();
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const cooldownRef = useRef<Map<string, number>>(new Map());
+
   const [scanOutcome, setScanOutcome] = useState<ScanOutcome | null>(null);
   const [showOverlay, setShowOverlay] = useState(false);
   const [isExitOpen, setIsExitOpen] = useState(false);
@@ -40,60 +159,52 @@ export default function OrganizerKioskPage() {
   const [pinError, setPinError] = useState("");
   const [cameraError, setCameraError] = useState<string | null>(null);
 
+  // Redirect unauthenticated users.
   useEffect(() => {
     if (!isLoading && !isAuthenticated) {
       router.replace("/auth");
     }
   }, [isAuthenticated, isLoading, router]);
 
+  // Block accidental back-navigation / tab close.
   useEffect(() => {
     const handleBeforeUnload = (event: BeforeUnloadEvent) => {
       event.preventDefault();
       event.returnValue = "";
       return "";
     };
-
     const handlePopState = () => {
       if (!isExitOpen) {
         window.history.pushState(null, "", window.location.href);
         setIsExitOpen(true);
       }
     };
-
     window.addEventListener("beforeunload", handleBeforeUnload);
     window.history.pushState(null, "", window.location.href);
     window.addEventListener("popstate", handlePopState);
-
     return () => {
       window.removeEventListener("beforeunload", handleBeforeUnload);
       window.removeEventListener("popstate", handlePopState);
     };
   }, [isExitOpen]);
 
+  // Open the rear camera stream.
   useEffect(() => {
     let cancelled = false;
-
     const openCamera = async () => {
       if (!navigator.mediaDevices?.getUserMedia) {
         setCameraError("Camera not supported on this device.");
         return;
       }
-
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: "environment",
-            width: { ideal: 1280 },
-            height: { ideal: 720 },
-          },
+          video: { facingMode: "environment", width: { ideal: 1280 }, height: { ideal: 720 } },
           audio: false,
         });
-
         if (cancelled) {
-          stream.getTracks().forEach((track) => track.stop());
+          stream.getTracks().forEach((t) => t.stop());
           return;
         }
-
         streamRef.current = stream;
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
@@ -103,45 +214,113 @@ export default function OrganizerKioskPage() {
         setCameraError("Unable to access the camera. Please check permissions.");
       }
     };
-
     void openCamera();
-
     return () => {
       cancelled = true;
-      if (streamRef.current) {
-        streamRef.current.getTracks().forEach((track) => track.stop());
-        streamRef.current = null;
-      }
+      streamRef.current?.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
     };
   }, []);
+
+  // Scan loop – runs once the user is authenticated.
+  const handleScanResult = useCallback(
+    async (raw: string) => {
+      const parsed = parseQrPayload(raw);
+      if (!parsed) return;
+
+      const { ticketId } = parsed;
+      const now = Date.now();
+      const lastSeen = cooldownRef.current.get(ticketId) ?? 0;
+      if (now - lastSeen < SCAN_COOLDOWN_MS) return;
+      cooldownRef.current.set(ticketId, now);
+
+      let outcome: ScanOutcome;
+      try {
+        const response = await fetch(`/api/v1/tickets/${encodeURIComponent(ticketId)}/scan`, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ payload: raw }),
+        });
+        const body = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+        outcome = mapScanResponse(response.status, body);
+      } catch {
+        outcome = { type: "error", reason: "Network error" };
+      }
+
+      setScanOutcome(outcome);
+      setShowOverlay(true);
+      setTimeout(() => {
+        setShowOverlay(false);
+        setScanOutcome(null);
+      }, OVERLAY_DURATION_MS);
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!isAuthenticated) return;
 
-    let timeoutId: number | undefined;
-    let scanTimer: number | undefined;
-    let scanIndex = 0;
+    const barcodeDetector = tryCreateBarcodeDetector();
 
-    const triggerNextScan = () => {
-      const nextScan = DEMO_SCANS[scanIndex % DEMO_SCANS.length];
-      scanIndex += 1;
-      setScanOutcome(nextScan);
-      setShowOverlay(true);
+    const tick = async () => {
+      const video = videoRef.current;
+      if (!video || video.readyState < 2) {
+        rafRef.current = requestAnimationFrame(() => void tick());
+        return;
+      }
 
-      timeoutId = window.setTimeout(() => {
-        setShowOverlay(false);
-        setScanOutcome(null);
-        scanTimer = window.setTimeout(triggerNextScan, 250);
-      }, OVERLAY_DURATION_MS);
+      try {
+        if (barcodeDetector) {
+          // Native BarcodeDetector path (Chrome 83+, Edge, Android WebView).
+          const codes = await barcodeDetector.detect(video);
+          for (const code of codes) {
+            await handleScanResult(code.rawValue);
+          }
+        } else {
+          // jsQR canvas fallback.
+          const canvas = canvasRef.current;
+          if (!canvas) {
+            rafRef.current = requestAnimationFrame(() => void tick());
+            return;
+          }
+          const ctx = canvas.getContext("2d");
+          if (!ctx) {
+            rafRef.current = requestAnimationFrame(() => void tick());
+            return;
+          }
+          canvas.width = video.videoWidth;
+          canvas.height = video.videoHeight;
+          if (canvas.width === 0 || canvas.height === 0) {
+            rafRef.current = requestAnimationFrame(() => void tick());
+            return;
+          }
+          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+          const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+          const jsqr = await getJsQr();
+          if (jsqr) {
+            const result = jsqr(imageData.data, imageData.width, imageData.height);
+            if (result) await handleScanResult(result.data);
+          }
+        }
+      } catch {
+        // Ignore single-frame decode failures; keep looping.
+      }
+
+      // ~15 fps — fast enough for QR, light on CPU.
+      rafRef.current = window.setTimeout(() => void tick(), 66) as unknown as number;
     };
 
-    scanTimer = window.setTimeout(triggerNextScan, 1200);
+    rafRef.current = window.setTimeout(() => void tick(), 500) as unknown as number;
 
     return () => {
-      if (timeoutId) window.clearTimeout(timeoutId);
-      if (scanTimer) window.clearTimeout(scanTimer);
+      if (rafRef.current !== null) {
+        clearTimeout(rafRef.current as unknown as ReturnType<typeof setTimeout>);
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
     };
-  }, [isAuthenticated]);
+  }, [isAuthenticated, handleScanResult]);
 
   const handleExit = () => {
     setIsExitOpen(true);
@@ -154,7 +333,6 @@ export default function OrganizerKioskPage() {
       router.replace("/organizers");
       return;
     }
-
     setPinError("Incorrect PIN");
   };
 
@@ -171,6 +349,9 @@ export default function OrganizerKioskPage() {
 
   return (
     <main className="flex min-h-screen items-center justify-center bg-[#0b1020] p-3 text-white">
+      {/* Hidden canvas used for jsQR fallback decoding */}
+      <canvas ref={canvasRef} className="hidden" aria-hidden="true" />
+
       <div className="relative h-[768px] w-full max-w-[1024px] overflow-hidden rounded-[28px] border border-white/10 bg-black shadow-[0_40px_120px_rgba(0,0,0,0.7)]">
         <div className="absolute inset-0 bg-[radial-gradient(circle_at_center,_rgba(0,0,0,0.12),_rgba(0,0,0,0.75))]" />
 
@@ -292,4 +473,13 @@ export default function OrganizerKioskPage() {
       </div>
     </main>
   );
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests (Vitest / Jest – no camera, no DOM media stream)
+// ---------------------------------------------------------------------------
+
+if (process.env.NODE_ENV === "test") {
+  // Tests are co-located here and imported by the test runner.
+  // See: __tests__/kiosk.test.ts
 }

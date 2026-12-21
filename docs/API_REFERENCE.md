@@ -408,7 +408,24 @@ The following endpoints are planned for future implementation:
 - `PUT /users/profile` - Update user profile
 
 ### Events
-- `GET /events` - List events
+- `GET /events` - List events (cursor pagination)
+
+  Query parameters:
+  - `limit` (optional): page size, default 20, maximum 100
+  - `cursor` (optional): opaque cursor from previous response `pagination.next_cursor`
+  - `count` (optional): set `false` to omit `meta.total` for faster responses (default true)
+
+  Response includes `pagination.has_more`, `pagination.page_size`, and `pagination.next_cursor`. Pass `pagination.next_cursor` as `cursor` in the next request. `meta.total` is included unless `count=false`.
+
+  Example:
+  ```
+  GET /api/v1/events?limit=20
+  ```
+  Response:
+  ```json
+  { "success": true, "data": [], "pagination": { "has_more": true, "page_size": 20, "next_cursor": "..." }, "meta": { "total": 100 } }
+  ```
+  Next page: `GET /api/v1/events?limit=20&cursor=...`
 - `POST /events` - Create event
 - `GET /events/:id` - Get event details
 - `PUT /events/:id` - Update event
@@ -421,3 +438,102 @@ The following endpoints are planned for future implementation:
 - Error responses are standardized across all endpoints
 - The API uses PostgreSQL as the primary database
 - CORS is configured for cross-origin requests
+
+---
+
+## Developer API Keys
+
+Organizers can create long-lived API keys to authenticate programmatic access
+(machine-to-machine) without storing a JWT.
+
+### Key lifecycle
+
+| Property | Value |
+|---|---|
+| Default expiry | **90 days** from creation (when `expires_in_days` is omitted) |
+| Allowed `expires_in_days` | 1 – 365 (inclusive) |
+| Pre-existing `NULL`-expiry keys | Left untouched — they do not expire |
+
+Keys are authenticated via `Authorization: Bearer sk_live_<32 random chars>`.
+Expired or revoked keys are rejected with `401 UNAUTHORIZED`.
+
+### POST /api/v1/settings/api-keys
+
+Create a new API key.
+
+**Request body:**
+```json
+{
+  "name": "My CI bot",
+  "expires_in_days": 90
+}
+```
+
+`expires_in_days` is optional. When omitted the key expires **90 days** from now.
+Explicitly supply a value in the range 1 – 365 to override the default.
+
+**Response (201):**
+```json
+{
+  "success": true,
+  "data": {
+    "id": "uuid",
+    "key": "sk_live_<32 chars>",
+    "prefix": "sk_live_",
+    "name": "My CI bot",
+    "created_at": "2024-06-15T10:00:00Z",
+    "expires_at": "2024-09-13T10:00:00Z"
+  },
+  "message": "API key created"
+}
+```
+
+> **Note:** The plaintext `key` is returned **only once** at creation. Store it
+> securely — it cannot be retrieved again.
+
+### GET /api/v1/settings/api-keys
+
+List active API keys for the authenticated organizer.
+
+**Response:**
+```json
+{
+  "success": true,
+  "data": [
+    {
+      "id": "uuid",
+      "prefix": "sk_live_",
+      "name": "My CI bot",
+      "created_at": "2024-06-15T10:00:00Z",
+      "last_used_at": "2024-06-20T08:30:00Z",
+      "is_active": true,
+      "expires_at": "2024-09-13T10:00:00Z"
+    }
+  ],
+  "message": "API keys retrieved"
+}
+```
+
+### DELETE /api/v1/settings/api-keys/:id
+
+Revoke (soft-delete) an API key. The key is deactivated immediately.
+
+---
+
+## Session Lifetime (JWT Refresh Cap)
+
+JWTs are valid for **24 hours**. The `/auth/refresh` endpoint extends the
+session window, but each token carries an `auth_time` claim stamped at the
+original login. Refreshes are rejected once the total session age exceeds
+**30 days** relative to `auth_time`.
+
+| Behaviour | Detail |
+|---|---|
+| Initial issuance | `auth_time` is set to the current Unix timestamp |
+| Refresh within 30 days | Succeeds; new token carries the original `auth_time` unchanged |
+| Refresh after 30 days | Returns `401 UNAUTHORIZED` with message *"Session has exceeded the maximum lifetime"* |
+| Legacy tokens (no `auth_time`) | Granted one migration refresh; the new token then carries `auth_time = now` |
+
+Configure the cap with the `MAX_SESSION_LIFETIME_DAYS` environment variable
+(default: `30`).
+

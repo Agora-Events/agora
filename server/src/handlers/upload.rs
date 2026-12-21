@@ -108,6 +108,66 @@ pub fn detect_mime_type(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// Helper to extract authenticated wallet address from auth extension or headers (Issue #1625).
+pub fn extract_authenticated_wallet(
+    auth_user: Option<&Extension<crate::middleware::auth::AuthUser>>,
+    headers: &axum::http::HeaderMap,
+    config_jwt_secret: &str,
+) -> Result<String, AppError> {
+    if let Some(Extension(user)) = auth_user {
+        if !user.wallet.trim().is_empty() {
+            return Ok(user.wallet.clone());
+        }
+    }
+
+    if let Some(org) = headers.get("x-api-key-organizer").and_then(|v| v.to_str().ok()) {
+        if !org.trim().is_empty() {
+            return Ok(org.to_string());
+        }
+    }
+
+    let header = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| AppError::AuthError("Missing Authorization header".to_string()))?;
+
+    let token = header.strip_prefix("Bearer ").ok_or_else(|| {
+        AppError::AuthError("Authorization header must use Bearer scheme".to_string())
+    })?;
+
+    let dev_prefix = format!("{}{}", "sk_", "live_");
+    if token.starts_with(&dev_prefix) {
+        return Err(AppError::AuthError("Invalid API key".to_string()));
+    }
+
+    let secret = if !config_jwt_secret.is_empty() {
+        config_jwt_secret.to_string()
+    } else {
+        match std::env::var("JWT_SECRET") {
+            Ok(s) if !s.is_empty() => s,
+            _ => return Err(AppError::AuthError("JWT secret not configured".to_string())),
+        }
+    };
+
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
+    validation.validate_exp = true;
+    let claims = jsonwebtoken::decode::<crate::handlers::auth::Claims>(
+        token,
+        &jsonwebtoken::DecodingKey::from_secret(secret.as_bytes()),
+        &validation,
+    )
+    .map(|data| data.claims)
+    .map_err(|e| AppError::AuthError(format!("Invalid or expired token: {e}")))?;
+
+    if claims.sub.trim().is_empty() {
+        return Err(AppError::AuthError(
+            "Authenticated wallet address cannot be empty".to_string(),
+        ));
+    }
+
+    Ok(claims.sub)
+}
+
 /// POST /upload/image
 ///
 /// Accepts a `multipart/form-data` request with a single `file` field.
@@ -116,6 +176,8 @@ pub fn detect_mime_type(bytes: &[u8]) -> Option<&'static str> {
 /// under a UUID-based key and returns the public URL.
 pub async fn upload_image(
     Extension(config): Extension<Config>,
+    auth_user: Option<Extension<crate::middleware::auth::AuthUser>>,
+    headers: axum::http::HeaderMap,
     mut multipart: Multipart,
 ) -> Response {
     let mut field = match multipart.next_field().await {

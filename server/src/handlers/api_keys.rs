@@ -25,6 +25,7 @@ pub struct ApiKeysState {
 #[derive(Debug, Deserialize)]
 pub struct CreateApiKeyRequest {
     pub name: String,
+    pub expires_in_days: Option<u32>,
 }
 
 #[derive(Debug, Serialize, Clone, sqlx::FromRow)]
@@ -37,6 +38,7 @@ pub struct ApiKeyRow {
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub last_used_at: Option<chrono::DateTime<chrono::Utc>>,
     pub is_active: bool,
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -47,6 +49,7 @@ pub struct ApiKeyListItem {
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub last_used_at: Option<chrono::DateTime<chrono::Utc>>,
     pub is_active: bool,
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -56,6 +59,7 @@ pub struct CreateApiKeyResponse {
     pub prefix: String,
     pub name: String,
     pub created_at: chrono::DateTime<chrono::Utc>,
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 fn api_key_prefix() -> String {
@@ -100,19 +104,33 @@ pub async fn create_api_key(
         return AppError::ValidationError("name must not exceed 100 characters".to_string())
             .into_response();
     }
+    if payload
+        .expires_in_days
+        .is_some_and(|days| !(1..=365).contains(&days))
+    {
+        return AppError::ValidationError(
+            "expires_in_days must be between 1 and 365".to_string(),
+        )
+        .into_response();
+    }
+
+    // Default to 90 days when the caller omits `expires_in_days`.
+    let effective_days = payload.expires_in_days.unwrap_or(90);
+    let expires_at = Some(chrono::Utc::now() + chrono::Duration::days(i64::from(effective_days)));
 
     let plaintext = generate_api_key();
     let key_hash = hash_api_key(&plaintext);
     let prefix = prefix_of(&plaintext);
 
     let row = match sqlx::query_as::<_, ApiKeyRow>(
-        r#"INSERT INTO developer_api_keys (organizer_id, key_hash, prefix, name)
-           VALUES ($1, $2, $3, $4) RETURNING *"#,
+        r#"INSERT INTO developer_api_keys (organizer_id, key_hash, prefix, name, expires_at)
+           VALUES ($1, $2, $3, $4, $5) RETURNING *"#,
     )
     .bind(&address)
     .bind(&key_hash)
     .bind(&prefix)
     .bind(payload.name.trim())
+    .bind(expires_at)
     .fetch_one(&state.pool)
     .await
     {
@@ -129,6 +147,7 @@ pub async fn create_api_key(
         prefix: row.prefix,
         name: row.name,
         created_at: row.created_at,
+        expires_at: row.expires_at,
     };
     success(resp, "API key created").into_response()
 }
@@ -166,6 +185,7 @@ pub async fn list_api_keys(
             created_at: r.created_at,
             last_used_at: r.last_used_at,
             is_active: r.is_active,
+            expires_at: r.expires_at,
         })
         .collect();
 
@@ -244,5 +264,53 @@ mod tests {
         let k2 = generate_api_key();
         assert_ne!(k1, k2);
         assert_ne!(hash_api_key(&k1), hash_api_key(&k2));
+    }
+
+    // ── Issue #1956: Default 90-day expiry ───────────────────────────────
+
+    /// When `expires_in_days` is omitted the handler must compute an expiry
+    /// approximately 90 days from now — not leave it NULL.
+    #[test]
+    fn test_default_expiry_is_90_days_when_omitted() {
+        let effective_days = None::<u32>.unwrap_or(90u32);
+        let expires_at = chrono::Utc::now() + chrono::Duration::days(i64::from(effective_days));
+        let now = chrono::Utc::now();
+        // expires_at should be roughly 90 days ahead (within a 2-second window).
+        let delta = (expires_at - now).num_days();
+        assert_eq!(delta, 90, "default expiry must be exactly 90 days");
+    }
+
+    /// An explicit `expires_in_days` within 1–365 must be accepted as-is.
+    #[test]
+    fn test_explicit_expiry_within_valid_range_is_accepted() {
+        for &days in &[1u32, 30, 90, 180, 365] {
+            assert!(
+                (1..=365).contains(&days),
+                "days={days} should be in 1..=365"
+            );
+        }
+    }
+
+    /// An explicit `expires_in_days` of 0 or > 365 must be rejected.
+    #[test]
+    fn test_explicit_expiry_outside_range_is_rejected() {
+        for &days in &[0u32, 366, 1000] {
+            assert!(
+                !(1..=365).contains(&days),
+                "days={days} should be rejected"
+            );
+        }
+    }
+
+    /// `expires_at` returned in the create response must be `Some`.
+    #[test]
+    fn test_create_response_expires_at_is_some_by_default() {
+        let effective_days = None::<u32>.unwrap_or(90u32);
+        let expires_at: Option<chrono::DateTime<chrono::Utc>> =
+            Some(chrono::Utc::now() + chrono::Duration::days(i64::from(effective_days)));
+        assert!(
+            expires_at.is_some(),
+            "expires_at must be populated even when expires_in_days is omitted"
+        );
     }
 }

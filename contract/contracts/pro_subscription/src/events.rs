@@ -1,4 +1,4 @@
-use soroban_sdk::{contracttype, Address};
+use soroban_sdk::{contracttype, Address, BytesN};
 
 use crate::types::SubscriptionTier;
 
@@ -22,6 +22,44 @@ pub enum ProSubscriptionEvent {
     ProMemberAdded,
     /// Organizer removed from the pro members list
     ProMemberRemoved,
+    /// Contract admin updated (emitted when a proposed admin accepts)
+    AdminUpdated,
+    /// Platform wallet updated
+    PlatformWalletUpdated,
+    /// Payment token updated
+    PaymentTokenUpdated,
+    /// Contract WASM upgraded
+    ContractUpgraded,
+    /// New admin proposed (two-step transfer, step 1)
+    AdminProposed,
+    /// Pending admin proposal cancelled by the current admin
+    AdminProposalCancelled,
+}
+
+/// Emitted when the current admin proposes a new admin
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminProposedEvent {
+    /// The current admin making the proposal
+    pub current_admin: Address,
+    /// The proposed admin, who must call `accept_admin`
+    pub proposed_admin: Address,
+    /// A previously pending proposal replaced by this one, if any
+    pub replaced: Option<Address>,
+    /// Ledger timestamp of the proposal
+    pub timestamp: u64,
+}
+
+/// Emitted when the current admin cancels a pending proposal
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminProposalCancelledEvent {
+    /// The current admin who cancelled
+    pub current_admin: Address,
+    /// The proposed admin whose proposal was cancelled
+    pub cancelled_admin: Address,
+    /// Ledger timestamp of the cancellation
+    pub timestamp: u64,
 }
 
 /// Emitted when the contract is initialized
@@ -82,6 +120,18 @@ pub struct SubscriptionCancelledEvent {
     pub timestamp: u64,
 }
 
+/// Emitted when a Pro subscription is found to have expired.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubscriptionExpiredEvent {
+    /// The organizer whose subscription expired.
+    pub organizer: Address,
+    /// The ledger timestamp at which the subscription expired.
+    pub expires_at: u64,
+    /// Ledger timestamp when the expiration was observed.
+    pub timestamp: u64,
+}
+
 /// Emitted when the pro monthly price is updated
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -113,5 +163,59 @@ pub struct ProMemberRemovedEvent {
     /// The organizer's wallet address
     pub organizer: Address,
     /// Ledger timestamp of the event
+    pub timestamp: u64,
+}
+
+/// Emitted when the contract admin is updated
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminUpdatedEvent {
+    /// The previous admin address
+    pub old_admin: Address,
+    /// The new admin address
+    pub new_admin: Address,
+    /// The admin who authorized the handover (the previous admin, who proposed it)
+    pub updated_by: Address,
+    /// Ledger timestamp of the update
+    pub timestamp: u64,
+}
+
+/// Emitted when the platform wallet is updated
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlatformWalletUpdatedEvent {
+    /// The previous platform wallet address
+    pub old_wallet: Address,
+    /// The new platform wallet address
+    pub new_wallet: Address,
+    /// Admin address that performed the update
+    pub updated_by: Address,
+    /// Ledger timestamp of the update
+    pub timestamp: u64,
+}
+
+/// Emitted when the accepted payment token is updated
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PaymentTokenUpdatedEvent {
+    /// The previous payment token contract address
+    pub old_token: Address,
+    /// The new payment token contract address
+    pub new_token: Address,
+    /// Admin address that performed the update
+    pub updated_by: Address,
+    /// Ledger timestamp of the update
+    pub timestamp: u64,
+}
+
+/// Emitted when the contract WASM is upgraded in place
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContractUpgradedEvent {
+    /// The WASM hash of the contract before the upgrade
+    pub old_wasm_hash: BytesN<32>,
+    /// The WASM hash of the contract after the upgrade
+    pub new_wasm_hash: BytesN<32>,
+    /// Ledger timestamp of the upgrade
     pub timestamp: u64,
 }

@@ -1,6 +1,6 @@
 import React from 'react';
 import { Alert } from 'react-native';
-import { render, fireEvent } from '@testing-library/react-native';
+import { render, fireEvent, waitFor } from '@testing-library/react-native';
 import CheckoutScreen from '../index';
 import { useTicketCheckout } from '@/hooks/useTicketCheckout';
 import { useAuth } from '@/hooks/useAuth';
@@ -20,6 +20,7 @@ import { useAuth } from '@/hooks/useAuth';
 let mockParams: Record<string, string> = { eventId: '1', eventTitle: 'Stellar Meridian 2026' };
 const mockPush = jest.fn();
 const mockReplace = jest.fn();
+const mockDraftStore = new Map<string, string>();
 
 jest.mock('expo-router', () => ({
   useLocalSearchParams: () => mockParams,
@@ -28,6 +29,15 @@ jest.mock('expo-router', () => ({
 
 jest.mock('@/hooks/useAuth');
 jest.mock('@/hooks/useTicketCheckout');
+jest.mock('@react-native-async-storage/async-storage', () => ({
+  getItem: jest.fn(async (key: string) => mockDraftStore.get(key) ?? null),
+  setItem: jest.fn(async (key: string, value: string) => {
+    mockDraftStore.set(key, value);
+  }),
+  removeItem: jest.fn(async (key: string) => {
+    mockDraftStore.delete(key);
+  }),
+}));
 
 const mockUseAuth = useAuth as jest.MockedFunction<typeof useAuth>;
 const mockUseTicketCheckout = useTicketCheckout as jest.MockedFunction<typeof useTicketCheckout>;
@@ -49,11 +59,16 @@ function idleCheckoutState() {
 
 beforeEach(() => {
   jest.clearAllMocks();
+  mockDraftStore.clear();
   mockParams = { eventId: '1', eventTitle: 'Stellar Meridian 2026' };
   mockUseTicketCheckout.mockReturnValue(idleCheckoutState());
   mockUseAuth.mockReturnValue({
     token: 'mock-jwt-token-agora',
-    user: { name: 'Agora User', email: 'user@example.com', walletAddress: 'GBUYERWALLETADDRESSTESTNETXXXXXXXXXXXXXXXXXXXXXXXXXXXX' },
+    user: {
+      name: 'Agora User',
+      email: 'user@example.com',
+      walletAddress: 'GBUYERWALLETADDRESSTESTNETXXXXXXXXXXXXXXXXXXXXXXXXXXXX',
+    },
     isAuthenticated: true,
     login: jest.fn(),
     logout: jest.fn(),
@@ -62,8 +77,15 @@ beforeEach(() => {
 });
 
 describe('CheckoutScreen', () => {
-  it('defaults to the first available tier and shows a matching order summary', () => {
-    const { getAllByText } = render(<CheckoutScreen />);
+  const waitForDraftReady = async (getByTestId: (testId: string) => any) => {
+    await waitFor(() =>
+      expect(getByTestId('checkout-confirm-button').props.accessibilityState?.disabled).toBe(false)
+    );
+  };
+
+  it('defaults to the first available tier and shows a matching order summary', async () => {
+    const { getAllByText, getByTestId } = render(<CheckoutScreen />);
+    await waitForDraftReady(getByTestId);
 
     // Event 1's mock catalogue: General Admission (150 USDC, first / default), VIP (450 USDC).
     // "General Admission" appears twice: once as the selected TierSelector
@@ -76,9 +98,10 @@ describe('CheckoutScreen', () => {
     expect(getAllByText('150.00 USDC').length).toBeGreaterThanOrEqual(2);
   });
 
-  it('updates the order summary when the quantity is incremented', () => {
+  it('updates the order summary when the quantity is incremented', async () => {
     const { getByTestId, getAllByText } = render(<CheckoutScreen />);
 
+    await waitForDraftReady(getByTestId);
     fireEvent.press(getByTestId('quantity-increment'));
     fireEvent.press(getByTestId('quantity-increment'));
 
@@ -86,9 +109,10 @@ describe('CheckoutScreen', () => {
     expect(getAllByText('450.00 USDC').length).toBeGreaterThanOrEqual(2);
   });
 
-  it('switches tiers and resets quantity back to 1', () => {
+  it('switches tiers and resets quantity back to 1', async () => {
     const { getByTestId, getAllByText } = render(<CheckoutScreen />);
 
+    await waitForDraftReady(getByTestId);
     fireEvent.press(getByTestId('quantity-increment')); // quantity -> 2
     fireEvent.press(getByTestId('tier-card-tier-vip'));
 
@@ -98,7 +122,7 @@ describe('CheckoutScreen', () => {
     expect(getAllByText('450.00 USDC').length).toBeGreaterThanOrEqual(2); // back to qty 1 at VIP price
   });
 
-  it('warns and does not start checkout when no wallet is configured', () => {
+  it('warns and does not start checkout when no wallet is configured', async () => {
     mockUseAuth.mockReturnValue({
       token: null,
       user: { name: 'Agora User', email: '', walletAddress: 'GDAGORA...' },
@@ -110,14 +134,16 @@ describe('CheckoutScreen', () => {
     const alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
 
     const { getByTestId } = render(<CheckoutScreen />);
+    await waitForDraftReady(getByTestId);
     fireEvent.press(getByTestId('checkout-confirm-button'));
 
     expect(alertSpy).toHaveBeenCalledWith('Wallet required', expect.any(String));
     expect(startCheckout).not.toHaveBeenCalled();
   });
 
-  it('calls startCheckout with the selected tier, quantity, and buyer wallet on confirm', () => {
+  it('calls startCheckout with the selected tier, quantity, and buyer wallet on confirm', async () => {
     const { getByTestId } = render(<CheckoutScreen />);
+    await waitForDraftReady(getByTestId);
     fireEvent.press(getByTestId('quantity-increment')); // quantity -> 2
 
     fireEvent.press(getByTestId('checkout-confirm-button'));
@@ -135,10 +161,47 @@ describe('CheckoutScreen', () => {
     );
   });
 
-  it('disables the confirm button and hides its label behind a spinner while submitting', () => {
-    mockUseTicketCheckout.mockReturnValue({ ...idleCheckoutState(), phase: 'in-progress', isSubmitting: true });
+  it('restores a saved tier and quantity and lets the attendee clear the draft', async () => {
+    const accountId = 'GBUYERWALLETADDRESSTESTNETXXXXXXXXXXXXXXXXXXXXXXXXXXXX';
+    const draftKey = `agora.checkout.draft.v1.${accountId}.1`;
+    mockDraftStore.set(draftKey, JSON.stringify({ eventId: '1', tierId: 'tier-vip', quantity: 2 }));
+
+    const { getByTestId, getByText } = render(<CheckoutScreen />);
+    await waitFor(() => {
+      expect(getByTestId('tier-card-tier-vip').props.accessibilityState?.selected).toBe(true);
+      expect(getByTestId('quantity-value').props.children).toBe(2);
+    });
+
+    fireEvent.press(getByTestId('checkout-clear-draft'));
+    await waitFor(() => expect(mockDraftStore.has(draftKey)).toBe(false));
+    expect(getByTestId('quantity-value').props.children).toBe(1);
+    expect(getByText('Saved selection cleared.')).toBeTruthy();
+  });
+
+  it('discards a saved selection whose tier is no longer available', async () => {
+    const accountId = 'GBUYERWALLETADDRESSTESTNETXXXXXXXXXXXXXXXXXXXXXXXXXXXX';
+    const draftKey = `agora.checkout.draft.v1.${accountId}.1`;
+    mockDraftStore.set(
+      draftKey,
+      JSON.stringify({ eventId: '1', tierId: 'tier-removed', quantity: 2 })
+    );
+
+    const { findByText } = render(<CheckoutScreen />);
+    expect(
+      await findByText('Your saved selection is no longer available and was cleared.')
+    ).toBeTruthy();
+    expect(mockDraftStore.has(draftKey)).toBe(false);
+  });
+
+  it('disables the confirm button and hides its label behind a spinner while submitting', async () => {
+    mockUseTicketCheckout.mockReturnValue({
+      ...idleCheckoutState(),
+      phase: 'in-progress',
+      isSubmitting: true,
+    });
 
     const { getByTestId, queryByText } = render(<CheckoutScreen />);
+    await waitFor(() => expect(getByTestId('checkout-confirm-button')).toBeTruthy());
 
     // Button.tsx swaps the title for an ActivityIndicator while `loading` is true.
     expect(queryByText('Confirm & Pay with USDC')).toBeNull();

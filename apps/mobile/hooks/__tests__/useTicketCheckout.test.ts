@@ -114,7 +114,7 @@ describe('useTicketCheckout', () => {
     );
   });
 
-  it('still reaches success with a receipt if only the backend recording step fails', async () => {
+  it('allows safe retry of backend recording without resubmitting on-chain payment', async () => {
     mockPurchaseTickets.mockResolvedValue({
       paymentId: 'pay-evt-1-def456',
       approvalTxHash: 'approval-hash-2',
@@ -123,7 +123,8 @@ describe('useTicketCheckout', () => {
       totalPaidUsdc: 50,
       checkInSecret: new Uint8Array(32).fill(1),
     });
-    mockRecordTicketPurchase.mockRejectedValue(new Error('network blip'));
+    mockRecordTicketPurchase.mockRejectedValueOnce(new Error('network blip'));
+    mockRecordTicketPurchase.mockResolvedValueOnce({ ticketId: 'ticket-retry-ok' });
 
     const { result } = renderHook(() => useTicketCheckout());
 
@@ -131,11 +132,19 @@ describe('useTicketCheckout', () => {
       await result.current.startCheckout(baseParams);
     });
 
+    await waitFor(() => expect(result.current.phase).toBe('error'));
+    expect(typeof result.current.retryRecording).toBe('function');
+    expect(result.current.errorMessage).toMatch(/save receipt|successful on-chain/i);
+
+    await act(async () => {
+      await result.current.retryRecording();
+    });
+
     await waitFor(() => expect(result.current.phase).toBe('success'));
-    // The payment already confirmed on-chain — a Postgres write failure must
-    // not be reported to the buyer as a failed purchase.
+    expect(mockPurchaseTickets).toHaveBeenCalledTimes(1);
+    expect(mockRecordTicketPurchase).toHaveBeenCalledTimes(2);
     expect(result.current.receipt?.paymentId).toBe('pay-evt-1-def456');
-    expect(result.current.receipt?.ticketId).toBe('pay-evt-1-def456'); // falls back to paymentId
+    expect(result.current.receipt?.ticketId).toBe('ticket-retry-ok');
   });
 
   it('moves to the error phase with a readable message when the chain call fails', async () => {
