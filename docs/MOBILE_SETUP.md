@@ -1,9 +1,12 @@
 # Mobile app (Expo)
 
+For native module requirements and the app's URL scheme, platform identifiers, and domain association setup, see the [mobile configuration reference](./MOBILE_CONFIGURATION.md).
+
 ## Prerequisites
 
 - `Node.js` 18+ and `pnpm`
-- `Expo Go` app (for testing on a real phone) **or** `Xcode` (for iOS simulator) / `Android Studio` (for Android emulator)
+- `Expo Go` for Expo Go-compatible testing
+- `Xcode` on macOS for iOS native builds, or `Android Studio` and the Android SDK for Android native builds
 
 ## Install and Run
 
@@ -21,10 +24,18 @@ Create a `.env` file in `apps/mobile` with your backend API URL:
 
 ```bash
 cd apps/mobile
-echo "EXPO_PUBLIC_API_URL=http://localhost:8080" > .env
+echo "EXPO_PUBLIC_API_URL=http://localhost:3001" > .env
 ```
 
-The mobile app defaults to `http://localhost:8080` if no environment variable is set. Point this to your local server (e.g., `http://10.0.2.2:3001` for Android emulator, `http://localhost:3001` for iOS simulator).
+The local backend listens on port `3001` by default (`PORT` in `server/.env`). Set `EXPO_PUBLIC_API_URL` to the backend host only; the app adds `/api/v1` itself. For a full local environment, start the backend as described in [Development Setup](./DEVELOPMENT_SETUP.md).
+
+| Target | `EXPO_PUBLIC_API_URL` |
+|---|---|
+| iOS Simulator | `http://localhost:3001` |
+| Android Emulator | `http://10.0.2.2:3001` (`10.0.2.2` maps to the host machine) |
+| Physical device | `http://<YOUR_LAN_IP>:3001` |
+
+Metro is the JavaScript bundler and normally uses port `8081`; it is not the backend API. The API uses port `3001`.
 
 ## Start the App
 
@@ -38,15 +49,29 @@ This opens the Metro bundler. To run on:
 
 - **iOS Simulator**: Press `i` or select "Run on iOS Simulator"
 - **Android Emulator**: Press `a` or select "Run on Android Emulator"
-- **Expo Go**: Scan the QR code with the Expo Go app on your phone
+- **Expo Go**: Scan the QR code with the Expo Go app on your phone for features supported by Expo Go
 
-## Pointing to Your Local Server
+## Choose A Runtime
 
-When running the Expo app:
+Expo Go is suitable for the standard React Native screens, navigation, API requests, and Expo SDK modules included in its client, such as the camera-based QR scanner and biometric UI. Device hardware and permissions still affect those features.
 
-- **iOS Simulator**: Use `http://localhost:3001` (or your backend port)
-- **Android Emulator**: Use `http://10.0.2.2:3001` (special alias for host loopback)
-- **Physical device with Expo Go**: Use your computer's local IP address (e.g., `http://192.168.1.100:3001`) - make sure your phone and computer are on the same WiFi network
+Expo Go does not contain this app's custom native modules. Use a native development build to test:
+
+- NFC reading via `react-native-nfc-manager` on organizer devices
+- Android HCE ticket emulation via `react-native-hce` (Android only; iOS does not allow third-party card emulation)
+- BLE scanning/connection via `react-native-ble-plx`
+- Installed-app deep links and iOS Universal Links / Android App Links using this app's identifiers
+
+For a local native build, run from `apps/mobile`:
+
+```bash
+npx expo run:android
+npx expo run:ios
+```
+
+The iOS command requires macOS and Xcode. Use a physical NFC-capable device for NFC hardware testing. After adding or changing a native dependency or native app configuration, rebuild and reinstall the development app; restarting Metro alone does not update native code. The current BLE mesh service supports central scanning but its peripheral advertiser is not implemented, so full peer-to-peer mesh operation is not currently available.
+
+If Expo Go reports a missing native module or fails while loading a screen that imports one, switch to a native development build. To test a deep link, install the native build and ensure the corresponding domain association files are deployed as described in the [mobile configuration reference](./MOBILE_CONFIGURATION.md).
 
 ## Running Tests and Lint
 
@@ -69,10 +94,10 @@ npx expo start --clear
 ```
 
 ### Port already in use
-If port `19000` or `19001` is already in use:
+If Metro's default port `8081` is already in use:
 
 ```bash
-pnpm start -- --port 19002
+pnpm start -- --port 8082
 ```
 
 ### Metro doesn't find the app

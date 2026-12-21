@@ -2,6 +2,8 @@
 
 Welcome to the Agora Mobile contributing guide! This guide covers everything you need to know to set up your local development environment, run the mobile app using Expo, connect to the backend server, and execute tests.
 
+For platform identifiers, URL associations, and native-module runtime requirements, see the [mobile configuration reference](./MOBILE_CONFIGURATION.md).
+
 ---
 
 ## 1. Overview & Architecture
@@ -22,9 +24,9 @@ Before getting started, make sure you have installed:
 - **Node.js:** v18.x or later (v20+ recommended)
 - **Package Manager:** `pnpm` (version 10+)
 - **Mobile Environment (choose one or more):**
-  - **Physical Device:** Install the **Expo Go** app from the App Store (iOS) or Google Play Store (Android).
-  - **iOS Simulator:** Requires macOS with Xcode and Xcode Command Line Tools installed.
-  - **Android Emulator:** Requires Android Studio with Android SDK and an Android Virtual Device (AVD) configured.
+   - **Expo Go:** Install the app from the App Store or Google Play for Expo Go-compatible features.
+   - **iOS native build:** Requires macOS with Xcode and Xcode Command Line Tools.
+   - **Android native build:** Requires Android Studio, Android SDK, and an Android Virtual Device (AVD) or physical device.
 
 ---
 
@@ -50,7 +52,7 @@ Before getting started, make sure you have installed:
    ```
    Set your backend API endpoint in `apps/mobile/.env`:
    ```ini
-   EXPO_PUBLIC_API_URL=http://localhost:8080
+   EXPO_PUBLIC_API_URL=http://localhost:3001
    ```
 
 ---
@@ -61,11 +63,13 @@ The mobile app communicates with the Agora backend server. When running locally,
 
 | Target Platform | `EXPO_PUBLIC_API_URL` Value | Notes |
 |---|---|---|
-| **iOS Simulator** | `http://localhost:8080` | Shares localhost directly with macOS host |
-| **Android Emulator** | `http://10.0.2.2:8080` | `10.0.2.2` maps to the host machine's loopback interface |
-| **Physical Device (Expo Go)** | `http://<YOUR_LAN_IP>:8080` (e.g. `http://192.168.1.150:8080`) | Device and development computer must be connected to the same Wi-Fi network |
+| **iOS Simulator** | `http://localhost:3001` | Shares localhost directly with macOS host |
+| **Android Emulator** | `http://10.0.2.2:3001` | `10.0.2.2` maps to the host machine's loopback interface |
+| **Physical Device** | `http://<YOUR_LAN_IP>:3001` (e.g. `http://192.168.1.150:3001`) | Device and development computer must be connected to the same Wi-Fi network; applies to Expo Go and native builds |
 
-To start the backend server locally (from repository root):
+The backend API defaults to port `3001` (`PORT` in `server/.env`). Metro is the JavaScript bundler and normally uses port `8081`; these are separate services.
+
+To start the backend server locally (from repository root), with its environment configured as described in [Development Setup](./DEVELOPMENT_SETUP.md):
 ```bash
 cargo run --manifest-path server/Cargo.toml
 ```
@@ -88,7 +92,7 @@ Once Metro is running, press one of the following interactive shortcuts in your 
 - `r` — Reload the connected app
 - `c` — Clear Metro bundler cache
 
-To scan the QR code on a physical device, open the **Expo Go** app and scan the terminal QR code.
+To scan the QR code on a physical device, open **Expo Go** for Expo Go-compatible features. NFC, Android HCE, and BLE require a native development build because their native modules are not included in Expo Go. Build locally with `npx expo run:android` or `npx expo run:ios` from `apps/mobile` (iOS requires macOS/Xcode). Rebuild after native dependency or app-configuration changes. See the [runtime and feature matrix](./MOBILE_CONFIGURATION.md#expo-go-and-native-builds) before choosing a runtime.
 
 ---
 
@@ -148,15 +152,18 @@ pnpm start -- --reset-cache
 ```
 
 ### Port Conflicts
-If port 8081 is already in use by another process:
+If Metro's port 8081 is already in use by another process:
 ```bash
 pnpm start -- --port 8082
 ```
 
 ### Network Request Failures on Physical Device
 1. Confirm your computer and phone are connected to the exact same Wi-Fi network.
-2. Check firewall settings to ensure incoming connections on your backend port (e.g. 8080) are permitted.
-3. Test your computer's LAN IP in your phone's browser: `http://<YOUR_IP>:8080/health`.
+2. Check firewall settings to ensure incoming connections on backend port 3001 are permitted.
+3. Test your computer's LAN IP in your phone's browser: `http://<YOUR_IP>:3001/health`.
+
+### Native module unavailable in Expo Go
+Expo Go does not include `react-native-nfc-manager`, `react-native-hce`, or `react-native-ble-plx`. Install and run a native development build (`npx expo run:android` or `npx expo run:ios`) to test those paths. Use a compatible physical device for NFC/HCE hardware tests; HCE is Android-only.
 
 ---
 

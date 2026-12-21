@@ -18,7 +18,7 @@ import { ProgressBar } from './step-1-basics';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
-const API_BASE_URL = process.env.EXPO_PUBLIC_API_URL ?? 'http://localhost:8080';
+const API_BASE_URL = process.env.EXPO_PUBLIC_API_URL ?? 'http://localhost:3001';
 
 // ─── Image Upload Helper ──────────────────────────────────────────────────────
 

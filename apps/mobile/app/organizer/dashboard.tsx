@@ -262,9 +262,9 @@ export default function OrganizerDashboard() {
     setScanVelocityData([]);
     setGateMetrics([]);
 
-    const apiUrl = process.env.EXPO_PUBLIC_API_URL || 'http://localhost:8080';
+    const apiUrl = process.env.EXPO_PUBLIC_API_URL || 'http://localhost:3001';
     const defaultWsUrl = /localhost|127\.0\.0\.1/.test(apiUrl)
-      ? 'ws://localhost:8080'
+      ? 'ws://localhost:3001'
       : apiUrl.replace(/\/api\/v1.*$/, '').replace(/^http/, 'ws');
     const wsBaseUrl = (process.env.EXPO_PUBLIC_WS_URL || defaultWsUrl).replace(/\/$/, '');
     const wsUrl = `${wsBaseUrl}/api/v1/ws/organizer`;
