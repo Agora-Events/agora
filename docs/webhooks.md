@@ -184,6 +184,11 @@ def agora_webhook():
 - Any `2xx` response is a successful delivery. Everything else counts as a
   failure, including `3xx`: redirects are not followed.
 - Each attempt times out after **5 seconds**.
+- Before each attempt Agora resolves the endpoint's host and connects to the
+  address it checked. If any resolved address is loopback, private, link-local
+  (including the `169.254.169.254` metadata address) or unspecified, nothing is
+  sent: the delivery goes straight to the dead-letter queue with the reason in
+  `last_error` and is not retried.
 - Agora makes **3 attempts** per endpoint. After a failed attempt it waits
   **1 second**, then **2 seconds** (doubling backoff), so the last attempt starts
   about 3 seconds after the first.
