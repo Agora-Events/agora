@@ -9,6 +9,7 @@ import {
   AnalyticsChartPlaceholder,
   useAnalytics,
 } from "@/components/analytics/analytics-kpi-card";
+import { TicketTierBreakdownCard } from "@/components/analytics/ticket-tier-breakdown-card";
 import { ExportAttendeesButton } from "@/components/dashboard/ExportAttendeesButton";
 import Image from "next/image";
 
@@ -383,11 +384,7 @@ export default function OrganizerAnalyticsDashboard() {
                       />
                     </ChartErrorBoundary>
                     <ChartErrorBoundary>
-                      <AnalyticsChartPlaceholder
-                        title="Ticket Tier Popularity"
-                        description="Breakdown of ticket tiers by price range. Understand which price points attract the most buyers."
-                        height="h-72"
-                      />
+                      <TicketTierBreakdownCard eventId={selectedEventId || undefined} />
                     </ChartErrorBoundary>
                   </section>
                 </div>

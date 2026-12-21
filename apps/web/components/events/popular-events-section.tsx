@@ -7,7 +7,6 @@ import { EventCard } from "./event-card";
 import { EventCardSkeleton } from "./event-card-skeleton";
 import { EmptyState } from "../ui/empty-state";
 import { Button } from "../ui/button";
-import { dataEvents } from "./mockups";
 import { useTranslations } from "next-intl";
 import { useDebounce } from "@/hooks/useDebounce";
 import { fetchPopularEvents, type DiscoverEvent } from "@/utils/api";
@@ -69,11 +68,6 @@ function sortEvents(events: DiscoverEvent[], sort: EventSort): DiscoverEvent[] {
 
 const ITEMS_PER_PAGE = 12;
 const SEARCH_DEBOUNCE_MS = 300;
-
-const defaultEvents: DiscoverEvent[] = dataEvents.map((e) => ({
-  ...e,
-  id: String(e.id),
-}));
 
 const container = {
   hidden: { opacity: 0 },
@@ -158,8 +152,10 @@ export function PopularEventsSection({
 
   const [sortBy, setSortBy] = useState<EventSort>("date-soonest");
   const [currentPage, setCurrentPage] = useState(1);
-  const [events, setEvents] = useState<DiscoverEvent[]>(initialEvents ?? defaultEvents);
-  const [isLoading, setIsLoading] = useState(false);
+  const [events, setEvents] = useState<DiscoverEvent[]>(initialEvents ?? []);
+  const [isLoading, setIsLoading] = useState(!initialEvents);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadCount, setReloadCount] = useState(0);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const mobileSearchInputRef = useRef<HTMLInputElement>(null);
@@ -170,13 +166,15 @@ export function PopularEventsSection({
     const loadEvents = async () => {
       try {
         setIsLoading(true);
+        setLoadError(null);
         const data = await fetchPopularEvents();
         if (active) {
           setEvents(data.events ?? data);
         }
-      } catch (err) {
+      } catch {
         if (active) {
-          setEvents(defaultEvents);
+          setEvents([]);
+          setLoadError("Could not load popular events");
           onError?.("Could not load popular events");
         }
       } finally {
@@ -190,7 +188,7 @@ export function PopularEventsSection({
     return () => {
       active = false;
     };
-  }, [onError]);
+  }, [onError, reloadCount]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -617,6 +615,7 @@ export function PopularEventsSection({
             ))}
 
           {!isLoading &&
+            !loadError &&
             paginatedEvents.map((event) => (
               <motion.div
                 key={event.id}
@@ -636,7 +635,20 @@ export function PopularEventsSection({
               </motion.div>
             ))}
 
-          {!isLoading && filteredAndSortedEvents.length === 0 && (
+          {!isLoading && loadError && (
+            <div className="col-span-full" role="alert">
+              <EmptyState
+                title={loadError}
+                description="Please check your connection and try again."
+                action={{
+                  label: "Retry",
+                  onClick: () => setReloadCount((c) => c + 1),
+                }}
+              />
+            </div>
+          )}
+
+          {!isLoading && !loadError && filteredAndSortedEvents.length === 0 && (
             <div className="col-span-full">
               <EmptyState
                 icon={

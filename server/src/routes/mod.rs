@@ -27,7 +27,7 @@ use axum::{
     middleware,
     response::IntoResponse,
     response::Response,
-    routing::{delete, get, patch, post},
+    routing::{delete, get, patch, post, put},
     Router,
 };
 use sqlx::PgPool;
@@ -56,11 +56,12 @@ use crate::handlers::{
     events::{
         clone_event, create_event, export_attendees_csv, flag_event, get_attendee_count,
         get_checkin_stats, get_event, get_event_counts, get_event_organizer, get_event_revenue,
-        get_event_share_link, get_event_social_proof, get_events_map, get_ratings_summary,
-        list_event_attendees, list_event_ratings, list_event_tickets, list_events,
-        list_events_by_category, list_featured_events, list_past_events, list_similar_events,
-        list_ticket_tiers, list_upcoming_events, search_events, set_event_featured,
-        submit_event_rating, toggle_event_flag, EventState,
+        get_event_share_link, get_event_social_proof, get_events_map, get_inventory_alert,
+        get_ratings_summary, list_event_attendees, list_event_ratings, list_event_tickets,
+        list_events, list_events_by_category, list_featured_events, list_past_events,
+        list_similar_events, list_ticket_tiers, list_upcoming_events, search_events,
+        set_event_featured, submit_event_rating, toggle_event_flag, upsert_inventory_alert,
+        EventState,
     },
     example_empty_success, example_not_found, example_validation_error,
     governance::{
@@ -129,6 +130,8 @@ use utoipa::OpenApi;
         crate::handlers::events::list_upcoming_events,
         crate::handlers::events::list_featured_events,
         crate::handlers::events::get_event_revenue,
+        crate::handlers::events::get_inventory_alert,
+        crate::handlers::events::upsert_inventory_alert,
         crate::handlers::tickets::get_ticket_pdf,
         crate::handlers::webhooks::create_webhook,
         crate::handlers::webhooks::list_webhooks,
@@ -147,6 +150,8 @@ use utoipa::OpenApi;
             crate::handlers::events::GetEventParams,
             crate::handlers::events::UpcomingParams,
             crate::handlers::events::EventRevenueResponse,
+            crate::handlers::events::CreateInventoryAlertRequest,
+            crate::models::event_inventory_alert::EventInventoryAlert,
             crate::handlers::webhooks::CreateWebhookRequest,
             crate::handlers::webhooks::CreateWebhookResponse,
             crate::handlers::webhooks::ListWebhooksParams,
@@ -211,6 +216,22 @@ pub async fn create_routes(
         waiting_room_config.grant_ttl_minutes,
         shutdown.clone(),
     );
+
+    // Inventory threshold alert worker
+    // Spawn immediately; it will stop when the shutdown token fires
+    let inventory_pool = pool.clone();
+    let inventory_redis = redis.clone();
+    let inventory_notifications = notifications.clone();
+    let inventory_shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        crate::services::inventory_alert_worker::run_inventory_alert_worker(
+            inventory_pool,
+            inventory_redis,
+            inventory_notifications,
+            inventory_shutdown,
+        )
+        .await;
+    });
 
     let event_state = EventState {
         pool: pool.clone(),
@@ -462,7 +483,10 @@ pub async fn create_routes(
             post(crate::handlers::webhooks::retry_webhook_failure),
         )
         .route("/:id", delete(crate::handlers::webhooks::delete_webhook))
-        .route("/:id/test", post(crate::handlers::webhooks::test_webhook))
+        .route(
+            "/:id/rotate-secret",
+            post(crate::handlers::webhooks::rotate_webhook_secret),
+        )
         .with_state(webhook_state);
 
     // Event routes with Redis caching
@@ -490,6 +514,7 @@ pub async fn create_routes(
         .route("/:id/tickets", get(list_event_tickets))
         .route("/:id/ticket-tiers", get(list_ticket_tiers))
         .route("/:id/similar", get(list_similar_events))
+        .route("/:id/inventory-alert", get(get_inventory_alert).post(upsert_inventory_alert))
         .route("/categories/:category_id", get(list_events_by_category))
         .with_state(event_state);
 
@@ -619,6 +644,22 @@ pub async fn create_routes(
         .route("/rates/circuit-breaker", get(circuit_breaker_status))
         .with_state(rates_state);
 
+    // Cross-device saved events (Issue #1902)
+    let saved_events_state = crate::handlers::saved_events::SavedEventsState {
+        pool: pool.clone(),
+    };
+    let saved_events_routes = Router::new()
+        .route(
+            "/",
+            get(crate::handlers::saved_events::list_saved_events),
+        )
+        .route(
+            "/:event_id",
+            put(crate::handlers::saved_events::save_event)
+                .delete(crate::handlers::saved_events::unsave_event),
+        )
+        .with_state(saved_events_state);
+
     // Sync routes for CRDT delta synchronization
     let sync_routes = Router::new()
         .route("/delta", post(delta_sync))
@@ -655,6 +696,7 @@ pub async fn create_routes(
         .nest("/geo", geo_geofence_routes)
         .nest("/pricing", pricing_routes)
         .nest("/sync", sync_routes)
+        .nest("/saved-events", saved_events_routes)
         .merge(rates_route)
         .layer(middleware::from_fn_with_state(
             api_key_auth_state,

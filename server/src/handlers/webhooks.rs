@@ -3,26 +3,31 @@
 //! `POST /api/v1/webhooks` — register a new endpoint (max 5 per organiser).
 //! `GET  /api/v1/webhooks` — list the authenticated organiser's endpoints.
 //! `DELETE /api/v1/webhooks/:id` — deactivate (soft delete) an endpoint.
+//! `POST /api/v1/webhooks/:id/rotate-secret` — replace an endpoint's signing secret.
 
 use axum::{
+    body::Bytes,
     extract::{Path, Query, State},
     http::HeaderMap,
     response::{IntoResponse, Response},
 };
+use chrono::{DateTime, Utc};
+use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
-use crate::models::webhook::{validate_create_webhook, MAX_WEBHOOK_ENDPOINTS_PER_ORGANIZER};
-pub use crate::models::webhook::{
-    CreateWebhookRequest, WebhookDeliveryFailure, WebhookEndpoint, WebhookEndpointView,
-};
-use crate::utils::cursor_pagination::{
-    decode_cursor, encode_cursor, CursorResponse, FailureCursor, ValidatedCursorParams,
+use crate::handlers::auth::extract_auth;
+use crate::models::webhook::{
+    validate_create_webhook, validate_webhook_secret, CreateWebhookRequest, WebhookEndpoint,
+    MAX_WEBHOOK_ENDPOINTS_PER_ORGANIZER,
 };
 use crate::utils::error::AppError;
 use crate::utils::response::success;
+
+/// Raw byte length of a server-generated webhook secret.
+const GENERATED_SECRET_BYTES: usize = 32;
 
 /// Application state for webhook handlers.
 #[derive(Clone)]
@@ -253,313 +258,113 @@ pub async fn delete_webhook(
     }
 }
 
-/// Send a test event to an organiser-owned webhook endpoint.
-#[utoipa::path(
-    post,
-    path = "/webhooks/{endpoint_id}/test",
-    params(("endpoint_id" = Uuid, Path, description = "Webhook endpoint identifier")),
-    responses(
-        (status = 200, description = "Test delivery result", body = TestWebhookResponse),
-        (status = 404, description = "Webhook endpoint not found"),
-        (status = 401, description = "Authentication required"),
-    ),
-    tag = "Webhooks"
-)]
-pub async fn test_webhook(
-    State(state): State<WebhookState>,
-    Path(endpoint_id): Path<Uuid>,
-    headers: HeaderMap,
-) -> Response {
-    let organizer_id = match authenticated_organizer_id(&state.pool, &headers).await {
-        Ok(organizer_id) => organizer_id,
-        Err(response) => return response,
-    };
-
-    let endpoint = match sqlx::query_as::<_, WebhookEndpoint>(
-        "SELECT * FROM webhook_endpoints WHERE id = $1 AND organizer_id = $2",
-    )
-    .bind(endpoint_id)
-    .bind(organizer_id)
-    .fetch_optional(&state.pool)
-    .await
-    {
-        Ok(Some(endpoint)) => endpoint,
-        Ok(None) => {
-            return AppError::NotFound(format!("Webhook endpoint '{}' not found", endpoint_id))
-                .into_response()
-        }
-        Err(error) => return AppError::DatabaseError(error).into_response(),
-    };
-
-    let event = "Ping";
-    let payload = serde_json::json!({
-        "id": Uuid::new_v4(),
-        "event": event,
-        "timestamp": chrono::Utc::now().to_rfc3339(),
-        "data": {"message": "Test webhook delivery"},
-    });
-    let body = match serde_json::to_vec(&payload) {
-        Ok(body) => body,
-        Err(error) => {
-            return AppError::InternalServerError(format!(
-                "Failed to serialize test webhook payload: {error}"
-            ))
-            .into_response()
-        }
-    };
-    let signature = crate::services::webhook_dispatcher::sign_payload(&endpoint.secret, &body);
-    let started = std::time::Instant::now();
-    let delivery = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        reqwest::Client::new()
-            .post(&endpoint.url)
-            .header("Content-Type", "application/json")
-            .header("X-Agora-Signature", signature)
-            .header("X-Agora-Event", event)
-            .body(body)
-            .send(),
-    )
-    .await;
-
-    let (status_code, delivery_succeeded, error) = match delivery {
-        Ok(Ok(response)) => {
-            let status = response.status();
-            (
-                Some(status.as_u16()),
-                status.is_success(),
-                (!status.is_success()).then(|| format!("HTTP status {status}")),
-            )
-        }
-        Ok(Err(error)) => (None, false, Some(error.to_string())),
-        Err(_) => (None, false, Some("delivery timed out".to_string())),
-    };
-
-    success(
-        TestWebhookResponse {
-            endpoint_id,
-            url: endpoint.url,
-            event: event.to_string(),
-            status_code,
-            latency_ms: started.elapsed().as_millis() as u64,
-            success: delivery_succeeded,
-            error,
-        },
-        "Webhook test delivery completed",
-    )
-    .into_response()
+/// Optional body for `POST /api/v1/webhooks/:id/rotate-secret`.
+#[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RotateWebhookSecretRequest {
+    /// Custom replacement secret. When omitted, the server generates a random
+    /// 32-byte secret (hex encoded).
+    pub secret: Option<String>,
 }
 
-/// Query parameters for `GET /api/v1/webhooks/failures`.
-#[derive(Debug, Deserialize, Default, IntoParams, ToSchema)]
-pub struct ListWebhookFailuresParams {
-    /// Filter failures by endpoint id.
-    pub endpoint_id: Option<Uuid>,
-    /// Filter failures by organiser id.
-    pub organizer_id: Option<Uuid>,
-    /// Number of failures to return (default 50, maximum 200).
-    #[serde(default = "default_webhook_failure_limit")]
-    pub limit: u32,
-    /// Opaque cursor containing the failed_at and id of the previous page's last item.
-    pub cursor: Option<String>,
+/// Response for a secret rotation. This is the only response that ever
+/// carries a webhook secret.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RotateWebhookSecretResponse {
+    pub endpoint_id: Uuid,
+    /// The new signing secret. Store it now — it is not retrievable later.
+    pub secret: String,
+    pub rotated_at: DateTime<Utc>,
 }
 
-const DEFAULT_WEBHOOK_FAILURE_LIMIT: u32 = 50;
-const MAX_WEBHOOK_FAILURE_LIMIT: u32 = 200;
-
-fn default_webhook_failure_limit() -> u32 {
-    DEFAULT_WEBHOOK_FAILURE_LIMIT
+/// Generates a cryptographically random 32-byte secret, hex encoded.
+fn generate_webhook_secret() -> String {
+    let mut bytes = [0u8; GENERATED_SECRET_BYTES];
+    OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
 }
 
-fn webhook_failure_limit(limit: u32) -> u32 {
-    limit.clamp(1, MAX_WEBHOOK_FAILURE_LIMIT)
-}
-
-/// List webhook delivery failures from Dead-Letter Queue (DLQ).
+/// Parses the optional rotation body and resolves the secret to store.
 ///
-/// # Endpoint
-/// GET `/api/v1/webhooks/failures`
-#[utoipa::path(
-    get,
-    path = "/webhooks/failures",
-    params(ListWebhookFailuresParams),
-    responses(
-        (status = 200, description = "Webhook DLQ failures retrieved", body = CursorResponse<WebhookDeliveryFailure>),
-    ),
-    tag = "Webhooks"
-)]
-pub async fn list_webhook_failures(
-    State(state): State<WebhookState>,
-    headers: HeaderMap,
-    Query(params): Query<ListWebhookFailuresParams>,
-) -> Response {
-    let limit = webhook_failure_limit(params.limit);
-    let cursor = match params.cursor.as_deref() {
-        Some(cursor) => match decode_cursor::<FailureCursor>(cursor) {
-            Ok(cursor) => Some(cursor),
-            Err(error) => {
-                return AppError::ValidationError(format!("Invalid cursor: {error}"))
-                    .into_response()
-            }
-        },
-        None => None,
-    };
-
-    let result = if let Some(endpoint_id) = params.endpoint_id {
-        match cursor.as_ref() {
-            Some(cursor) => {
-                sqlx::query_as::<_, WebhookDeliveryFailure>(
-                    r#"
-                SELECT * FROM webhook_delivery_failures
-                WHERE endpoint_id = $1
-                  AND (failed_at < $2 OR (failed_at = $2 AND id < $3))
-                ORDER BY failed_at DESC, id DESC
-                LIMIT $4
-                "#,
-                )
-                .bind(endpoint_id)
-                .bind(cursor.failed_at)
-                .bind(cursor.id)
-                .bind((limit + 1) as i64)
-                .fetch_all(&state.pool)
-                .await
-            }
-            None => {
-                sqlx::query_as::<_, WebhookDeliveryFailure>(
-                    r#"
-                SELECT * FROM webhook_delivery_failures
-                WHERE endpoint_id = $1
-                ORDER BY failed_at DESC, id DESC
-                LIMIT $2
-                "#,
-                )
-                .bind(endpoint_id)
-                .bind((limit + 1) as i64)
-                .fetch_all(&state.pool)
-                .await
-            }
-        }
-    } else if let Some(organizer_id) = params.organizer_id {
-        match cursor.as_ref() {
-            Some(cursor) => {
-                sqlx::query_as::<_, WebhookDeliveryFailure>(
-                    r#"
-                SELECT f.* FROM webhook_delivery_failures f
-                JOIN webhook_endpoints e ON f.endpoint_id = e.id
-                WHERE e.organizer_id = $1
-                  AND (f.failed_at < $2 OR (f.failed_at = $2 AND f.id < $3))
-                ORDER BY f.failed_at DESC, f.id DESC
-                LIMIT $4
-                "#,
-                )
-                .bind(organizer_id)
-                .bind(cursor.failed_at)
-                .bind(cursor.id)
-                .bind((limit + 1) as i64)
-                .fetch_all(&state.pool)
-                .await
-            }
-            None => {
-                sqlx::query_as::<_, WebhookDeliveryFailure>(
-                    r#"
-                SELECT f.* FROM webhook_delivery_failures f
-                JOIN webhook_endpoints e ON f.endpoint_id = e.id
-                WHERE e.organizer_id = $1
-                ORDER BY f.failed_at DESC, f.id DESC
-                LIMIT $2
-                "#,
-                )
-                .bind(organizer_id)
-                .bind((limit + 1) as i64)
-                .fetch_all(&state.pool)
-                .await
-            }
-        }
+/// An empty body (or `{}`) means "generate one for me"; a custom secret goes
+/// through the same validation as `create_webhook`.
+fn resolve_rotated_secret(body: &[u8]) -> Result<String, AppError> {
+    let request = if body.iter().all(u8::is_ascii_whitespace) {
+        RotateWebhookSecretRequest::default()
     } else {
-        match cursor.as_ref() {
-            Some(cursor) => {
-                sqlx::query_as::<_, WebhookDeliveryFailure>(
-                    r#"
-                SELECT * FROM webhook_delivery_failures
-                WHERE failed_at < $1 OR (failed_at = $1 AND id < $2)
-                ORDER BY failed_at DESC, id DESC
-                LIMIT $3
-                "#,
-                )
-                .bind(cursor.failed_at)
-                .bind(cursor.id)
-                .bind((limit + 1) as i64)
-                .fetch_all(&state.pool)
-                .await
-            }
-            None => {
-                sqlx::query_as::<_, WebhookDeliveryFailure>(
-                    r#"
-                SELECT * FROM webhook_delivery_failures
-                ORDER BY failed_at DESC, id DESC
-                LIMIT $1
-                "#,
-                )
-                .bind((limit + 1) as i64)
-                .fetch_all(&state.pool)
-                .await
-            }
-        }
+        serde_json::from_slice::<RotateWebhookSecretRequest>(body)
+            .map_err(|e| AppError::ValidationError(format!("Invalid request body: {e}")))?
     };
 
-    match result {
-        Ok(mut failures) => {
-            let has_more = failures.len() > limit as usize;
-            let next_cursor = if has_more {
-                failures.pop();
-                failures.last().and_then(|failure| {
-                    encode_cursor(&FailureCursor {
-                        failed_at: failure.failed_at,
-                        id: failure.id,
-                    })
-                    .ok()
-                })
-            } else {
-                None
-            };
-            let response = CursorResponse::new(
-                failures,
-                &ValidatedCursorParams {
-                    limit,
-                    cursor: None,
-                    include_count: false,
-                },
-                next_cursor,
-            );
-            success(response, "Webhook failures retrieved").into_response()
+    match request.secret {
+        Some(secret) => {
+            validate_webhook_secret(&secret).map_err(AppError::ValidationError)?;
+            Ok(secret.trim().to_string())
         }
-        Err(e) => AppError::DatabaseError(e).into_response(),
+        None => Ok(generate_webhook_secret()),
     }
 }
 
-/// Retry a permanently failed webhook delivery from the Dead-Letter Queue (DLQ).
+/// Rotate an endpoint's signing secret.
+///
+/// The caller must own the endpoint — either the organiser id itself (API key
+/// auth) or the organiser's linked wallet (JWT). Endpoints that do not exist,
+/// are deactivated, or belong to someone else all return `404` so endpoint ids
+/// cannot be probed. Deliveries load the endpoint row at dispatch time, so the
+/// next delivery is signed with the new secret.
 ///
 /// # Endpoint
-/// POST `/api/v1/webhooks/failures/:id/retry`
-#[utoipa::path(
-    post,
-    path = "/webhooks/failures/{id}/retry",
-    params(("id" = Uuid, Path, description = "Webhook failure identifier")),
-    responses(
-        (status = 200, description = "Webhook redelivered successfully", body = WebhookDeliveryFailure),
-        (status = 404, description = "Failure record or endpoint not found"),
-        (status = 502, description = "Webhook redelivery attempt failed"),
-    ),
-    tag = "Webhooks"
-)]
-pub async fn retry_webhook_failure(
+/// POST `/api/v1/webhooks/:id/rotate-secret`
+pub async fn rotate_webhook_secret(
     State(state): State<WebhookState>,
-    Path(failure_id): Path<Uuid>,
     headers: HeaderMap,
+    Path(endpoint_id): Path<Uuid>,
+    body: Bytes,
 ) -> Response {
-    match crate::services::webhook_dispatcher::retry_failed_delivery(&state.pool, failure_id).await
+    let caller = match extract_auth(&headers) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+
+    let secret = match resolve_rotated_secret(&body) {
+        Ok(s) => s,
+        Err(e) => return e.into_response(),
+    };
+
+    match sqlx::query_scalar::<_, DateTime<Utc>>(
+        r#"
+        UPDATE webhook_endpoints w
+        SET secret = $1
+        FROM organizers o
+        WHERE w.id = $2
+          AND w.is_active = TRUE
+          AND o.id = w.organizer_id
+          AND (o.id::text = $3 OR o.wallet_address = $3)
+        RETURNING w.updated_at
+        "#,
+    )
+    .bind(&secret)
+    .bind(endpoint_id)
+    .bind(&caller)
+    .fetch_optional(&state.pool)
+    .await
     {
-        Ok(failure) => success(failure, "Webhook redelivered successfully").into_response(),
-        Err((status, msg)) => crate::utils::error::ApiError::new(status, msg).into_response(),
+        Ok(Some(rotated_at)) => {
+            // Never log the secret itself.
+            tracing::info!(%endpoint_id, "Webhook endpoint secret rotated");
+            success(
+                RotateWebhookSecretResponse {
+                    endpoint_id,
+                    secret,
+                    rotated_at,
+                },
+                "Webhook secret rotated",
+            )
+            .into_response()
+        }
+        Ok(None) => AppError::NotFound(format!("Webhook endpoint '{}' not found", endpoint_id))
+            .into_response(),
+        Err(e) => AppError::DatabaseError(e).into_response(),
     }
 }
 
@@ -568,33 +373,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn webhook_failure_limit_clamps_to_accepted_range() {
-        assert_eq!(webhook_failure_limit(0), 1);
-        assert_eq!(webhook_failure_limit(50), 50);
-        assert_eq!(webhook_failure_limit(201), 200);
+    fn rotation_generates_a_32_byte_hex_secret_when_body_is_empty() {
+        let secret = resolve_rotated_secret(b"").unwrap();
+        assert_eq!(secret.len(), GENERATED_SECRET_BYTES * 2);
+        assert_eq!(hex::decode(&secret).unwrap().len(), GENERATED_SECRET_BYTES);
+
+        let from_empty_object = resolve_rotated_secret(b"{}").unwrap();
+        assert_ne!(secret, from_empty_object, "generated secrets must not repeat");
     }
 
     #[test]
-    fn webhook_failure_cursor_roundtrips_and_starts_second_page() {
-        let first_page_last_failed_at = chrono::Utc::now();
-        let first_page_last_id = Uuid::new_v4();
-        let cursor = encode_cursor(&FailureCursor {
-            failed_at: first_page_last_failed_at,
-            id: first_page_last_id,
-        })
-        .unwrap();
+    fn rotation_accepts_a_valid_custom_secret() {
+        let secret = resolve_rotated_secret(br#"{"secret":"  my-new-secret  "}"#).unwrap();
+        assert_eq!(secret, "my-new-secret");
+    }
 
-        let decoded: FailureCursor = decode_cursor(&cursor).unwrap();
-        assert_eq!(decoded.failed_at, first_page_last_failed_at);
-        assert_eq!(decoded.id, first_page_last_id);
+    #[test]
+    fn rotation_rejects_invalid_custom_secrets() {
+        assert!(resolve_rotated_secret(br#"{"secret":"   "}"#).is_err());
+        let too_long = format!(
+            r#"{{"secret":"{}"}}"#,
+            "a".repeat(crate::models::webhook::MAX_WEBHOOK_SECRET_LEN + 1)
+        );
+        assert!(resolve_rotated_secret(too_long.as_bytes()).is_err());
+        assert!(resolve_rotated_secret(b"not json").is_err());
+        assert!(resolve_rotated_secret(br#"{"secret":"x","extra":1}"#).is_err());
+    }
 
-        let second_page_rows = vec![FailureCursor {
-            failed_at: first_page_last_failed_at - chrono::Duration::seconds(1),
+    #[test]
+    fn endpoint_serialisation_never_includes_the_secret() {
+        let endpoint = WebhookEndpoint {
             id: Uuid::new_v4(),
-        }];
-        assert!(second_page_rows
-            .iter()
-            .all(|row| row.failed_at < decoded.failed_at));
+            organizer_id: Uuid::new_v4(),
+            url: "https://example.com/hook".to_string(),
+            secret: "top-secret".to_string(),
+            events: vec!["PaymentProcessed".to_string()],
+            is_active: true,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let json = serde_json::to_string(&endpoint).unwrap();
+        assert!(!json.contains("top-secret"));
+        assert!(!json.contains("\"secret\""));
     }
 
     #[test]

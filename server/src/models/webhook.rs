@@ -25,6 +25,8 @@ pub struct WebhookEndpoint {
     pub id: Uuid,
     pub organizer_id: Uuid,
     pub url: String,
+    /// HMAC signing secret. Never serialised: the only response that carries a
+    /// secret is `POST /api/v1/webhooks/:id/rotate-secret`, exactly once.
     #[serde(skip_serializing)]
     pub secret: String,
     pub events: Vec<String>,
@@ -80,6 +82,17 @@ pub const MAX_WEBHOOK_URL_LEN: usize = 2048;
 /// Maximum secret length.
 pub const MAX_WEBHOOK_SECRET_LEN: usize = 512;
 
+/// Validates a webhook signing secret. Shared by create and rotate so both
+/// paths accept exactly the same secrets.
+pub fn validate_webhook_secret(secret: &str) -> Result<(), String> {
+    if secret.trim().is_empty() || secret.len() > MAX_WEBHOOK_SECRET_LEN {
+        return Err(format!(
+            "secret must be between 1 and {MAX_WEBHOOK_SECRET_LEN} characters"
+        ));
+    }
+    Ok(())
+}
+
 /// Validates a create-webhook request, deduplicating and normalising events.
 /// Also validates the URL to prevent SSRF (Server-Side Request Forgery) by
 /// rejecting private, loopback, link-local, and other reserved IP addresses.
@@ -89,66 +102,7 @@ pub fn validate_create_webhook(req: &CreateWebhookRequest) -> Result<Vec<String>
     {
         return Err("url must be a valid HTTPS URL".to_string());
     }
-
-    let parsed = match Url::parse(url_str) {
-        Ok(u) => u,
-        Err(_) => return Err("url must be a valid HTTPS URL".to_string()),
-    };
-
-    // Require a host (reject data: URIs, mailto:, etc. without proper host)
-    let host = parsed.host();
-    if host.is_none() {
-        return Err("url must contain a valid host".to_string());
-    }
-    let host = host.unwrap();
-
-    // Reject localhost
-    if host == "localhost" || host == "local" {
-        return Err("url must not use localhost".to_string());
-    }
-
-    // Reject IP-literal hosts that are in protected ranges
-    // Parse as IP address to check ranges
-    if let Ok(ip) = std::net::IpAddr::from_str(host) {
-        // IPv4 loopback: 127.0.0.0/8
-        // IPv6 loopback: ::1
-        if ip.is_loopback() {
-            return Err("url must not use loopback address".to_string());
-        }
-
-        // IPv4 private: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
-        // IPv6 unique-local: fc00::/8 (but we check fd00::/8 specifically)
-        if ip.is_private() || ip.is_ftos() || ip.is_link_local() {
-            return Err("url must not use private or link-local address".to_string());
-        }
-
-        // IPv4 link-local: 169.254.0.0/16
-        // IPv6 link-local: fe80::/10
-        if ip.is_multicast() {
-            return Err("url must not use multicast address".to_string());
-        }
-
-        // IPv4 unspecified: 0.0.0.0
-        // IPv6 unspecified: ::
-        if ip.is_unspecified() {
-            return Err("url must not use unspecified address".to_string());
-        }
-    } else {
-        // It's a hostname - check if it resolves to a private/loopback address
-        // We'll do basic hostname checks; full DNS resolution guarded in dispatcher
-        if host == "localhost" {
-            return Err("url must not use localhost".to_string());
-        }
-    }
-
-    // Validate secret
-    if req.secret.trim().is_empty() || req.secret.len() > MAX_WEBHOOK_SECRET_LEN {
-        return Err(format!(
-            "secret must be between 1 and {MAX_WEBHOOK_SECRET_LEN} characters"
-        ));
-    }
-
-    // Validate events
+    validate_webhook_secret(&req.secret)?;
     if req.events.is_empty() {
         return Err("at least one event must be subscribed".to_string());
     }

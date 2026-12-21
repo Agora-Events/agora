@@ -309,18 +309,40 @@ Validates a signed attendee ticket QR payload and checks the corresponding ticke
 - `404` — ticket or QR payload not found
 - `409` — ticket already scanned or QR already used
 
-### Webhooks
+### POST /webhooks/:id/rotate-secret
 
-Organizer webhook endpoints. Payload format, signature verification
-(`X-Agora-Signature`), retries and deduplication are covered in
-**[webhooks.md](webhooks.md)**.
+Replaces the HMAC signing secret of a webhook endpoint. The next delivery to the endpoint is signed (`X-Agora-Signature`) with the new secret.
 
-- `POST /webhooks` - Register an endpoint (max 5 active per organizer)
-- `GET /webhooks` - List endpoints (secrets are never returned)
-- `DELETE /webhooks/:id` - Deactivate an endpoint
-- `POST /webhooks/:id/test` - Send a signed `Ping` delivery
-- `GET /webhooks/failures` - List deliveries that failed all retries
-- `POST /webhooks/failures/:id/retry` - Redeliver a failed message
+**Authentication:** `Authorization: Bearer <JWT>` or a developer API key, same as the other webhook routes. The caller must own the endpoint, either as the organizer (API key) or through the organizer's linked wallet (JWT).
+
+**Request Body (optional):**
+```json
+{
+  "secret": "my-new-signing-secret"
+}
+```
+
+Leave out the body (or send `{}`) and the server generates a random 32-byte secret, hex-encoded (64 characters). A custom secret goes through the same rules as `POST /webhooks`: 1–512 characters, not blank. Surrounding whitespace is trimmed.
+
+**Response (200):**
+```json
+{
+  "success": true,
+  "data": {
+    "endpoint_id": "550e8400-e29b-41d4-a716-446655440000",
+    "secret": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+    "rotated_at": "2026-12-18T09:00:00Z"
+  },
+  "message": "Webhook secret rotated"
+}
+```
+
+This is the only response that returns a webhook secret. Store it right away: `GET /webhooks`, `POST /webhooks`, and every other endpoint leave the `secret` field out of webhook objects.
+
+**Errors:**
+- `400` — invalid custom secret or malformed body
+- `401` — missing or invalid credentials
+- `404` — the endpoint does not exist, is deactivated, or belongs to another organizer
 
 ## Error Codes Reference
 

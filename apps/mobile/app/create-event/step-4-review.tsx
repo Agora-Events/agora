@@ -14,6 +14,7 @@ import Colors from '@/constants/Colors';
 import Button from '@/components/ui/Button';
 import { useEventCreationForm } from '@/hooks/useEventCreationForm';
 import { useAuth } from '@/hooks/useAuth';
+import { useEventDraft } from '@/hooks/useEventDraft';
 import { ProgressBar } from './step-1-basics';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
@@ -137,6 +138,7 @@ export default function Step4Review() {
   const router = useRouter();
   const form = useEventCreationForm();
   const { token } = useAuth();
+  const { discardDraft } = useEventDraft();
 
   const [status, setStatus] = React.useState<SubmitStatus>('idle');
   const [uploadProgress, setUploadProgress] = React.useState(0);
@@ -276,6 +278,25 @@ export default function Step4Review() {
 
   const handleBack = () => router.back();
 
+  const handleDiscardDraft = () => {
+    Alert.alert(
+      'Clear Draft',
+      'This will delete your unsaved changes. Are you sure?',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Clear Draft',
+          style: 'destructive',
+          onPress: () => {
+            discardDraft();
+            router.replace('/(tabs)/discover');
+          },
+        },
+      ],
+      { cancelable: true }
+    );
+  };
+
   const isSubmitting = ['uploading', 'creating', 'signing'].includes(status);
 
   // ── Render ────────────────────────────────────────────────────────────────
@@ -389,6 +410,13 @@ export default function Step4Review() {
           disabled={isSubmitting}
           style={styles.backBtn}
         />
+        {/* Clear draft button */}
+        <Pressable
+          onPress={handleDiscardDraft}
+          style={styles.clearDraftBtn}
+        >
+          <Text style={styles.clearDraftText}>🗑 Clear Draft</Text>
+        </Pressable>
         <Button
           title={isSubmitting ? 'Publishing…' : '🚀 Publish Event'}
           onPress={handleSubmit}
@@ -483,6 +511,18 @@ const styles = StyleSheet.create({
 
   navRow: { flexDirection: 'row', gap: 12, marginTop: 28 },
   backBtn: { flex: 1 },
+  clearDraftBtn: {
+    paddingVertical: 12,
+    paddingHorizontal: 16,
+    borderRadius: 8,
+    backgroundColor: '#2C2C2E',
+  },
+  clearDraftText: {
+    fontSize: 14,
+    color: Colors.accentRed,
+    fontWeight: '600',
+    textAlign: 'center',
+  },
   publishBtn: { flex: 2 },
 });
 

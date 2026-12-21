@@ -27,6 +27,9 @@ pub trait CacheLayer: Send + Sync {
 
     /// Remove a cached value.
     async fn delete(&self, key: &str);
+
+    /// Set a value only if it doesn't exist (Redis SETNX).
+    async fn set_nx(&self, key: &str, value: &str, ttl: Duration) -> bool;
 }
 
 /// Redis cache client wrapper
@@ -115,6 +118,25 @@ impl RedisCache {
     pub fn connection(&self) -> redis::aio::ConnectionManager {
         self.client.clone()
     }
+
+    /// Set a value only if it doesn't exist (Redis SETNX).
+    /// Returns `true` if the key was set, `false` if it already existed.
+    pub async fn set_nx(&mut self, key: &str, value: &str, ttl: Duration) -> Result<bool, RedisError> {
+        use redis::Cmd;
+        let mut conn = self.client.clone();
+        
+        // First try to set with NX option
+        let result: Option<()> = redis::cmd("SET")
+            .arg(key)
+            .arg(value)
+            .arg("NX")
+            .arg("EX")
+            .arg(ttl.as_secs())
+            .query_async(&mut conn)
+            .await?;
+        
+        Ok(result.is_some())
+    }
 }
 
 #[async_trait]
@@ -152,6 +174,26 @@ impl CacheLayer for RedisCache {
         let mut client = self.client.clone();
         if let Err(e) = client.del::<_, ()>(key).await {
             tracing::warn!("Redis CacheLayer delete error for {}: {:?}", key, e);
+        }
+    }
+
+    async fn set_nx(&self, key: &str, value: &str, ttl: Duration) -> bool {
+        use redis::Cmd;
+        let mut client = self.client.clone();
+        match redis::cmd("SET")
+            .arg(key)
+            .arg(value)
+            .arg("NX")
+            .arg("EX")
+            .arg(ttl.as_secs())
+            .query_async::<_, Option<()>>(&mut client)
+            .await
+        {
+            Ok(result) => result.is_some(),
+            Err(e) => {
+                tracing::warn!("Redis CacheLayer set_nx error for {}: {:?}", key, e);
+                false
+            }
         }
     }
 }
@@ -198,6 +240,22 @@ impl CacheLayer for MemoryCache {
 
     async fn delete(&self, key: &str) {
         self.entries.remove(key);
+    }
+
+    async fn set_nx(&self, key: &str, value: &str, ttl: Duration) -> bool {
+        use std::collections::hash_map::Entry;
+        let now = Instant::now();
+        
+        match self.entries.entry(key.to_string()) {
+            Entry::Occupied(_) => false, // Key already exists
+            Entry::Vacant(entry) => {
+                entry.insert(CacheEntry {
+                    value: value.to_string(),
+                    expires_at: now + ttl,
+                });
+                true
+            }
+        }
     }
 }
 
