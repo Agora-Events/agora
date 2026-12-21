@@ -27,7 +27,7 @@ use axum::{
     middleware,
     response::IntoResponse,
     response::Response,
-    routing::{delete, get, patch, post},
+    routing::{delete, get, patch, post, put},
     Router,
 };
 use sqlx::PgPool;
@@ -619,6 +619,22 @@ pub async fn create_routes(
         .route("/rates/circuit-breaker", get(circuit_breaker_status))
         .with_state(rates_state);
 
+    // Cross-device saved events (Issue #1902)
+    let saved_events_state = crate::handlers::saved_events::SavedEventsState {
+        pool: pool.clone(),
+    };
+    let saved_events_routes = Router::new()
+        .route(
+            "/",
+            get(crate::handlers::saved_events::list_saved_events),
+        )
+        .route(
+            "/:event_id",
+            put(crate::handlers::saved_events::save_event)
+                .delete(crate::handlers::saved_events::unsave_event),
+        )
+        .with_state(saved_events_state);
+
     // Sync routes for CRDT delta synchronization
     let sync_routes = Router::new()
         .route("/delta", post(delta_sync))
@@ -655,6 +671,7 @@ pub async fn create_routes(
         .nest("/geo", geo_geofence_routes)
         .nest("/pricing", pricing_routes)
         .nest("/sync", sync_routes)
+        .nest("/saved-events", saved_events_routes)
         .merge(rates_route)
         .layer(middleware::from_fn_with_state(
             api_key_auth_state,

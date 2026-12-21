@@ -8,6 +8,7 @@ import 'react-native-reanimated';
 
 import { ThemeProvider, useThemeContext } from '@/context/ThemeContext';
 import { useAuth } from '@/hooks/useAuth';
+import { useSavedEventsSync } from '@/hooks/useSavedEvents';
 import ErrorBoundary from '@/components/ui/ErrorBoundary';
 import AppStatusBar from '@/components/ui/AppStatusBar';
 import { Colors } from '@/constants/Colors';
@@ -106,6 +107,7 @@ function getTicketIdFromUrl(url: string): string | null {
 
 function AppNavigation() {
   const { isAuthenticated, redirectPath, setRedirectPath, clearRedirectPath } = useAuth();
+  useSavedEventsSync();
   const segments = useSegments();
   const router = useRouter();
   const navTheme = useAgoraNavTheme();
