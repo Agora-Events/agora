@@ -6,7 +6,13 @@
  * pins, offline falls back to cached data — is testable without rendering a
  * map. That matters here: the map is a native module, and a test that imports
  * it needs a native runtime the CI job does not have.
+ *
+ * Issue #1903 adds accessible date bounds; issue #1904 adds price filtering.
+ * Both remain pure functions here so the list and map cannot drift apart.
  */
+
+import { parseDateBoundary } from './dateRange';
+import { matchesPriceFilter } from './priceFilter';
 
 export interface DiscoverEvent {
   id: string;
@@ -17,15 +23,35 @@ export interface DiscoverEvent {
   latitude?: number | null;
   longitude?: number | null;
   venue?: string | null;
+  /** Minimum ticket price when the feed exposes a range. */
+  minPriceUsdc?: number | null;
+  /** Maximum ticket price when the feed exposes a range. */
+  maxPriceUsdc?: number | null;
+  /** Single-price shorthand (e.g. an event with one ticket tier). */
+  priceUsdc?: number | null;
+  /** Ticket tiers used to derive the event's price range. */
+  ticketTiers?: ReadonlyArray<{ priceUsdc: number }> | null;
 }
 
 export interface DiscoverFilters {
   query?: string;
   category?: string | null;
-  /** ISO date — events starting on or after this instant. */
+  /**
+   * ISO instant or `YYYY-MM-DD`. A date-only value is interpreted as the
+   * start of that local calendar day.
+   */
   dateFrom?: string;
-  /** ISO date — events starting on or before this instant. */
+  /**
+   * ISO instant or `YYYY-MM-DD`. A date-only value is interpreted as the end
+   * of that local calendar day.
+   */
   dateTo?: string;
+  /** Only events whose tickets are all free. */
+  freeOnly?: boolean;
+  /** Minimum ticket price in USD(C). */
+  minPrice?: number | null;
+  /** Maximum ticket price in USD(C). */
+  maxPrice?: number | null;
 }
 
 /** Coordinates used when location permission is denied or unavailable. */
@@ -50,8 +76,14 @@ export function filterEvents(
   filters: DiscoverFilters = {},
 ): DiscoverEvent[] {
   const query = filters.query?.trim().toLowerCase() ?? "";
-  const from = filters.dateFrom ? Date.parse(filters.dateFrom) : null;
-  const to = filters.dateTo ? Date.parse(filters.dateTo) : null;
+  const fromDate = parseDateBoundary(filters.dateFrom, "start");
+  const toDate = parseDateBoundary(filters.dateTo, "end");
+  const from = fromDate ? fromDate.getTime() : null;
+  const to = toDate ? toDate.getTime() : null;
+  const priceFilterActive =
+    filters.freeOnly === true ||
+    (filters.minPrice != null && Number.isFinite(filters.minPrice)) ||
+    (filters.maxPrice != null && Number.isFinite(filters.maxPrice));
 
   return events.filter((event) => {
     if (filters.category && event.category !== filters.category) return false;
@@ -69,6 +101,17 @@ export function filterEvents(
       if (Number.isNaN(startsAt)) return false;
       if (from !== null && startsAt < from) return false;
       if (to !== null && startsAt > to) return false;
+    }
+
+    if (
+      priceFilterActive &&
+      !matchesPriceFilter(event, {
+        freeOnly: filters.freeOnly,
+        minPrice: filters.minPrice,
+        maxPrice: filters.maxPrice,
+      })
+    ) {
+      return false;
     }
 
     return true;

@@ -39,19 +39,30 @@ const PERSISTABLE_FILTER_KEYS: Array<keyof PersistedDiscoverState['filters']> = 
   'category',
   'dateFrom',
   'dateTo',
+  'freeOnly',
+  'minPrice',
+  'maxPrice',
 ];
 
 function sanitize(raw: unknown): PersistedDiscoverState {
   if (!raw || typeof raw !== 'object') return DEFAULT_STATE;
   const obj = raw as Record<string, unknown>;
+  const rawFilters =
+    obj.filters && typeof obj.filters === 'object'
+      ? (obj.filters as Record<string, unknown>)
+      : {};
 
   const filters: PersistedDiscoverState['filters'] = {};
   for (const key of PERSISTABLE_FILTER_KEYS) {
-    const val = obj.filters && typeof obj.filters === 'object'
-      ? (obj.filters as Record<string, unknown>)[key]
-      : undefined;
-    if (typeof val === 'string' && val.length > 0) {
-      (filters as Record<string, string>)[key] = val;
+    const val = rawFilters[key];
+    if (key === 'freeOnly') {
+      if (typeof val === 'boolean') filters.freeOnly = val;
+    } else if (key === 'minPrice' || key === 'maxPrice') {
+      if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+        filters[key] = val;
+      }
+    } else if (typeof val === 'string' && val.length > 0) {
+      filters[key] = val;
     }
   }
 

@@ -6,6 +6,7 @@ import {
   type DiscoverEvent,
   type DiscoverFilters,
 } from "../lib/discoverFilters";
+import { getKnownTiersForEvent } from "../lib/ticketTiers";
 
 /**
  * Fetches the discover feed with caching and an offline fallback (issue #1004).
@@ -39,13 +40,26 @@ export interface UseDiscoverEventsResult {
 }
 
 
+function withPriceData(event: DiscoverEvent): DiscoverEvent {
+  const knownTiers = getKnownTiersForEvent(event.id);
+  const raw = event as DiscoverEvent & { min_ticket_price?: number | null };
+  return {
+    ...event,
+    minPriceUsdc:
+      event.minPriceUsdc ??
+      (typeof raw.min_ticket_price === "number" ? raw.min_ticket_price : null),
+    ticketTiers: knownTiers ?? event.ticketTiers ?? null,
+  };
+}
+
 async function fetchDiscoverEvents(signal: AbortSignal): Promise<DiscoverEvent[]> {
   const res = await fetch(apiUrl('/events/discover'), { signal });
   if (!res.ok) throw new Error(`Discover request failed (${res.status})`);
   const body = await res.json();
   // Accept either a bare array or an envelope, so the hook does not break the
   // screen if the backend adds pagination metadata later.
-  return Array.isArray(body) ? body : (body?.data ?? []);
+  const events: DiscoverEvent[] = Array.isArray(body) ? body : (body?.data ?? []);
+  return events.map(withPriceData);
 }
 
 export function useDiscoverEvents(filters: DiscoverFilters = {}) {
@@ -95,7 +109,7 @@ export function useDiscoverEvents(filters: DiscoverFilters = {}) {
       if (cache) {
         setEvents(cache.events);
       } else {
-        setEvents(mockEvents as DiscoverEvent[]);
+        setEvents((mockEvents as DiscoverEvent[]).map(withPriceData));
       }
       setOffline(true);
       setError(err instanceof Error ? err.message : "Could not reach the server");
@@ -111,7 +125,7 @@ export function useDiscoverEvents(filters: DiscoverFilters = {}) {
   // Update debounced query when search input changes
   useEffect(() => {
     if (filters.query !== queryRef.current) {
-      queryRef.current = filters.query;
+      queryRef.current = filters.query ?? "";
       if (debounceTimerRef.current) {
         clearTimeout(debounceTimerRef.current);
       }

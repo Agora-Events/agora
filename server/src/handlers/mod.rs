@@ -16,6 +16,7 @@ pub mod profile;
 pub mod qr_payload;
 pub mod rates;
 pub mod recommendations;
+pub mod saved_events;
 pub mod soroban_listener;
 pub mod sync;
 pub mod tickets;
