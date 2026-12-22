@@ -66,6 +66,10 @@ This separation of concerns allows the backend to scale independently, supports 
 ## Design Resources
 
 - [**Figma Design File**](https://www.figma.com/design/cpRUhrSlBVxGElm18Fa2Uh/Agora-event?node-id=0-1&t=qBlO0jnjQHQaHn2Z-1)
+- [Mobile date, time, and currency behavior](docs/mobile-localization-currency-time.md)
+- [Safe mobile support diagnostics](docs/mobile-support-diagnostics.md)
+- [Mobile data storage and retention inventory](docs/mobile-data-storage-retention.md)
+- [Mobile offline and cached-data behavior](docs/mobile-offline-behavior.md)
 
 ## Contributing
 
