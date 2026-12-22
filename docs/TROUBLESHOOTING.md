@@ -164,7 +164,21 @@ Grant Agora camera access in the device's system settings (iOS: Settings → Ago
 
 ### Secure storage or wallet key is unavailable
 
-Confirm the app is using a compatible `expo-secure-store` native module. Restart the app after granting device credential or biometric access if requested. Do not clear app storage or uninstall the app as an initial recovery step: those actions can erase the locally stored Stellar secret key, ticket vault contents, and drafts. Back up the wallet secret before a reset; Agora cannot restore a secret key removed from device storage. A Metro cache clear does not remove this data.
+Confirm the app is using a compatible `expo-secure-store` native module. Restart the app after granting device credential or biometric access if requested. Do not clear app storage or uninstall the app as an initial recovery step: those actions can erase the locally stored Stellar secret key, ticket vault contents, and drafts.
+
+If the key is still backed up separately, import it again through the wallet
+screen and verify the public `G...` address. Generating or importing a wallet
+replaces the key currently stored by the app and does not export or back up the
+previous secret automatically. The app currently has no secret-key export or
+copy action.
+
+Agora cannot restore a secret key removed from device storage. Never send or
+paste the secret key into support channels. Use the public address,
+transaction ID, network, and error details instead.
+
+See [Mobile Wallet Key Storage and Recovery](mobile-wallet-recovery.md) for
+platform boundaries and recovery procedures. A Metro cache clear does not
+remove secure-storage data.
 
 ## Blockchain Errors
 

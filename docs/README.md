@@ -6,6 +6,9 @@
 - [DEVELOPMENT_SETUP.md](DEVELOPMENT_SETUP.md) — local development environment setup
 - [TROUBLESHOOTING.md](TROUBLESHOOTING.md) — common setup problems and fixes
 - [TESTING.md](TESTING.md) — testing strategy and commands
+- [mobile-organizer-guide.md](mobile-organizer-guide.md) — mobile organizer workflows, scanning, and gate operations
+- [mobile-wallet-recovery.md](mobile-wallet-recovery.md) — wallet key storage, replacement, backup, and recovery
+- [mobile-accessibility-checklist.md](mobile-accessibility-checklist.md) — manual VoiceOver/TalkBack and dynamic-type verification
 
 ## Reference
 
