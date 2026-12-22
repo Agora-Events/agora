@@ -28,9 +28,15 @@ This guide collects the most common setup problems contributors hit while workin
    cargo update
    cargo build
    ```
-6. Verify Soroban/Stellar environment files before contract or devnet work:
-   - `contract/.env.devnet`
-   - contract IDs and wallet values required by `contract/scripts/deploy_devnet.sh`
+Or for contracts:
+
+```bash
+cd contract
+cargo update
+cargo test
+```
+
+Avoid manually editing `Cargo.lock` unless you know exactly why it changed.
 
 ## Database Errors
 
@@ -102,15 +108,63 @@ cargo update
 cargo build
 ```
 
-Or for contracts:
+## Mobile App (Expo) Troubleshooting
+
+The app is in `apps/mobile`. Run the commands below from that directory unless noted otherwise. The package script is `pnpm start` (`expo start`); Metro uses port `8081` by default. The Rust API server defaults to port `3001`.
+
+### Metro cache or port errors
+
+For stale bundles, unresolved modules after installing dependencies, or unexpected behavior after switching branches, stop Metro with `Ctrl+C`, then restart with a cleared bundler cache:
 
 ```bash
-cd contract
-cargo update
-cargo test
+pnpm start -- --clear
 ```
 
-Avoid manually editing `Cargo.lock` unless you know exactly why it changed.
+This removes Metro's generated cache only. It does not remove app data, local drafts, ticket data, or the stored wallet key. If port `8081` is occupied, start Metro on another port:
+
+```bash
+pnpm start -- --port 8082
+```
+
+The API port remains `3001`; changing Metro's port does not change the backend URL.
+
+### Device cannot reach the backend
+
+Start the backend from the repository root with `cargo run --manifest-path server/Cargo.toml`. The server defaults to `3001` and exposes its health endpoint at `/api/v1/health`. Put the host-only URL (do not append `/api/v1`) in `apps/mobile/.env`:
+
+```ini
+# iOS Simulator
+EXPO_PUBLIC_API_URL=http://localhost:3001
+
+# Android Emulator
+EXPO_PUBLIC_API_URL=http://10.0.2.2:3001
+
+# Physical device on the same LAN
+EXPO_PUBLIC_API_URL=http://192.168.1.100:3001
+```
+
+Check `http://<same-host>:3001/api/v1/health` from the target environment. For a physical device, use the computer's LAN IP, put both devices on the same Wi-Fi, and allow inbound connections to port `3001` through the computer firewall. Restart Metro after changing `.env`.
+
+### Expo Go says a native module is missing
+
+Expo Go contains a fixed set of native modules. `expo-camera` and `expo-secure-store` are included, but this app also depends on native modules such as BLE, NFC, and HCE that Expo Go does not include. Use a native development build for those features:
+
+```bash
+cd apps/mobile
+pnpm exec expo run:ios
+# or
+pnpm exec expo run:android
+```
+
+Rebuild the development app after adding or changing native dependencies; clearing Metro's cache cannot add native code to Expo Go.
+
+### Camera permission or scanner startup fails
+
+Grant Agora camera access in the device's system settings (iOS: Settings → Agora → Camera; Android: Settings → Apps → Agora → Permissions → Camera), then return to the scanner. If permission was denied permanently, enable it in settings rather than expecting another prompt. Close other apps that may be using the camera and retry. Permission text is configured in `apps/mobile/app.json`; changing native permission configuration requires rebuilding the app.
+
+### Secure storage or wallet key is unavailable
+
+Confirm the app is using a compatible `expo-secure-store` native module. Restart the app after granting device credential or biometric access if requested. Do not clear app storage or uninstall the app as an initial recovery step: those actions can erase the locally stored Stellar secret key, ticket vault contents, and drafts. Back up the wallet secret before a reset; Agora cannot restore a secret key removed from device storage. A Metro cache clear does not remove this data.
 
 ## Blockchain Errors
 
