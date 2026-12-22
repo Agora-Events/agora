@@ -1,37 +1,44 @@
 use crate::storage::{
-    add_discount_hash, add_payment_to_buyer_index, add_to_active_escrow_by_token,
+    add_discount_hash, bump_config, add_payment_to_buyer_index, add_to_active_escrow_by_token,
     add_to_active_escrow_total, add_to_daily_withdrawn_amount,
     add_to_total_fees_collected_by_token, add_to_total_volume_processed, add_token_to_whitelist,
-    get_admin, get_bulk_refund_index, get_daily_withdrawn_amount, get_event_balance,
-    get_event_payments, get_event_registry, get_highest_bid, get_oracle_address,
+    get_admin, get_bulk_refund_index, get_daily_withdrawn_amount, get_discount_code,
+    remove_discount_code,
+    get_event_balance, get_event_payments, get_event_registry, get_highest_bid, get_oracle_address,
     get_partial_refund_index, get_partial_refund_percentage, get_payment, get_platform_wallet,
-    get_proposal, get_slippage_bps, get_total_fees_collected_by_token, get_total_governors,
-    get_transfer_fee, get_usdc_token, get_withdrawal_cap, has_price_switched,
-    increment_proposal_count, is_auction_closed, is_discount_hash_used, is_discount_hash_valid,
-    is_event_disputed, is_governor, is_initialized, is_paused, is_token_whitelisted,
-    mark_discount_hash_used, remove_payment_from_buyer_index, remove_token_from_whitelist,
-    set_admin, set_auction_closed, set_bulk_refund_index, set_event_dispute_status,
-    set_event_registry, set_governor, set_highest_bid, set_initialized, set_is_paused,
-    set_oracle_address, set_partial_refund_index, set_partial_refund_percentage,
-    set_platform_wallet, set_price_switched, set_proposal, set_slippage_bps, set_total_governors,
-    set_transfer_fee, set_usdc_token, set_withdrawal_cap, store_payment,
+    get_poaps_by_attendee, get_pro_subscription_contract, get_proposal, get_slippage_bps,
+    get_ticket_payment_id, get_total_fees_collected_by_token, get_total_governors, get_transfer_fee,
+    get_usdc_token, get_validation_hash, get_withdrawal_cap, has_price_switched,
+    increment_proposal_count,
+    is_auction_closed, is_discount_hash_used, is_discount_hash_valid, is_governor, is_initialized,
+    is_paused, is_poap_minted as is_poap_minted_storage, is_token_whitelisted,
+    mark_discount_hash_used, mark_poap_minted, next_ticket_id, remove_payment_from_buyer_index,
+    remove_token_from_whitelist, set_admin, set_auction_closed, set_bulk_refund_index,
+    set_discount_code, set_event_registry, set_governor, set_highest_bid, set_initialized,
+    set_is_paused, set_oracle_address, set_partial_refund_index, set_partial_refund_percentage,
+    set_platform_wallet, set_price_switched, set_proposal, set_slippage_bps,
+    set_ticket_payment_id, set_total_governors, set_transfer_fee, set_usdc_token,
+    set_withdrawal_cap, store_payment, store_validation_hash,
     subtract_from_active_escrow_by_token, subtract_from_active_escrow_total,
-    subtract_from_total_fees_collected_by_token, update_event_balance,
+    subtract_from_total_fees_collected_by_token, update_event_balance, verify_secret,
 };
 use crate::types::{
-    DataKey, HighestBid, ParameterChange, ParameterProposal, Payment, PaymentStatus,
-    ProposalStatus, MAX_BPS, TRANSFER_FEE_BPS,
+    BulkCheckInResult, BulkCheckInStatus, DataKey, DiscountData, HighestBid, ParameterChange,
+    ParameterProposal, Payment, PaymentStatus, ProposalStatus, PurchaseOptions, MAX_BPS,
+    TRANSFER_FEE_BPS,
 };
 use crate::{
     error::TicketPaymentError,
     events::{
         AgoraEvent, AuctionClosedEvent, BidPlacedEvent, BulkRefundProcessedEvent,
         ContractPausedEvent, ContractUpgraded, ContractVerificationFailedEvent,
-        DiscountCodeAppliedEvent, DisputeStatusChangedEvent, FeeSettledEvent,
+        DiscountCodeAppliedEvent, DiscountCodeDeactivatedEvent, DisputeStatusChangedEvent, EscrowWithdrawalApprovedEvent,
+        EscrowWithdrawalExecutedEvent, EscrowWithdrawalProposedEvent, FeeSettledEvent,
         GlobalPromoAppliedEvent, GovernanceActionExecutedEvent, InitializationEvent,
-        PartialRefundProcessedEvent, PaymentProcessedEvent, PaymentStatusChangedEvent,
-        PriceSwitchedEvent, ProposalCreatedEvent, ProposalVotedEvent, RevenueClaimedEvent,
-        TicketTransferredEvent,
+        MaxTicketsPerWalletUpdatedEvent, OracleUpdatedEvent, PartialRefundProcessedEvent,
+        PaymentProcessedEvent, PaymentStatusChangedEvent, PoapMintedEvent, PriceSwitchedEvent,
+        ProposalCreatedEvent, ProposalVotedEvent, RevenueClaimedEvent, SlippageUpdatedEvent,
+        TicketCheckedInEvent, TicketTransferredEvent, WithdrawalCapUpdatedEvent,
     },
 };
 use soroban_sdk::{
@@ -39,142 +46,73 @@ use soroban_sdk::{
 };
 
 const MAX_ORACLE_PRICE_AGE_SECS: u64 = 3600;
+const ESCROW_DELAY: u64 = 86400;
 
 /// Minimum claimable amount in stroops (0.01 USDC).
 /// Balances at or below this threshold are swept in full to avoid dust.
 const DUST_THRESHOLD: i128 = 10_000;
 
-// Price Oracle interface
-pub mod price_oracle {
-    use soroban_sdk::{contractclient, Address, Env};
+/// Maximum number of items allowed in any bulk/batch entry point.
+/// Calls with more than this many items are rejected with
+/// [`TicketPaymentError::BatchTooLarge`] before any state is written.
+pub const MAX_BATCH_SIZE: u32 = 50;
 
-    #[soroban_sdk::contracttype]
-    #[derive(Clone, Debug, Eq, PartialEq)]
-    pub struct PriceData {
-        pub price: i128,
-        pub timestamp: u64,
-    }
-
-    #[contractclient(name = "OracleClient")]
-    pub trait PriceOracleInterface {
-        fn lastprice(env: Env, asset: Address) -> Option<PriceData>;
-    }
-}
-
-// Event Registry interface
-pub mod event_registry {
-    use soroban_sdk::{contractclient, Address, Env, String};
-
-    #[soroban_sdk::contracttype]
-    #[derive(Clone, Debug, Eq, PartialEq)]
-    pub enum EventStatus {
-        Active,
-        Inactive,
-        Cancelled,
-    }
-
-    #[soroban_sdk::contracttype]
-    #[derive(Clone, Debug, Eq, PartialEq)]
-    pub struct PaymentInfo {
-        pub payment_address: Address,
-        pub platform_fee_percent: u32,
-        pub custom_fee_bps: Option<u32>,
-    }
-
-    #[soroban_sdk::contracttype]
-    #[derive(Clone, Debug, Eq, PartialEq)]
-    pub struct EventInventory {
-        pub current_supply: i128,
-        pub max_supply: i128,
-    }
-
-    /// Loyalty profile mirrored from the event_registry contract
-    #[soroban_sdk::contracttype]
-    #[derive(Clone, Debug, Eq, PartialEq)]
-    pub struct GuestProfile {
-        pub guest_address: Address,
-        pub loyalty_score: u64,
-        pub total_tickets_purchased: u32,
-        pub total_spent: i128,
-        pub last_updated: u64,
-    }
-
-    #[contractclient(name = "Client")]
-    pub trait EventRegistryInterface {
-        fn get_event_payment_info(env: Env, event_id: String) -> PaymentInfo;
-        fn get_event(env: Env, event_id: String) -> Option<EventInfo>;
-        fn get_organizer_address(env: Env, event_id: String) -> Option<Address>;
-        fn increment_inventory(env: Env, event_id: String, tier_id: String, quantity: u32);
-        fn decrement_inventory(env: Env, event_id: String, tier_id: String);
-        fn get_global_promo_bps(env: Env) -> u32;
-        fn get_promo_expiry(env: Env) -> u64;
-        fn is_scanner_authorized(env: Env, event_id: String, scanner: Address) -> bool;
-        fn update_loyalty_score(
-            env: Env,
-            caller: Address,
-            guest: Address,
-            tickets_purchased: u32,
-            amount_spent: i128,
-        );
-        fn get_loyalty_discount_bps(env: Env, guest: Address) -> u32;
-        fn get_guest_profile(env: Env, guest: Address) -> Option<GuestProfile>;
-    }
-
-    pub use crate::types::AuctionConfig;
-
-    #[soroban_sdk::contracttype]
-    #[derive(Clone, Debug, Eq, PartialEq)]
-    pub struct TicketTier {
-        pub name: String,
-        pub price: i128,
-        pub early_bird_price: i128,
-        pub early_bird_deadline: u64,
-        pub usd_price: i128,
-        pub tier_limit: i128,
-        pub current_sold: i128,
-        pub is_refundable: bool,
-        pub auction_config: soroban_sdk::Vec<AuctionConfig>,
-    }
-
-    #[soroban_sdk::contracttype]
-    #[derive(Clone, Debug, Eq, PartialEq)]
-    pub struct Milestone {
-        pub sales_threshold: i128,
-        pub release_percent: u32,
-    }
-
-    #[soroban_sdk::contracttype]
-    #[derive(Clone, Debug, Eq, PartialEq)]
-    pub struct EventInfo {
-        pub event_id: String,
-        pub name: String,
-        pub organizer_address: Address,
-        pub payment_address: Address,
-        pub platform_fee_percent: u32,
-        pub is_active: bool,
-        pub status: EventStatus,
-        pub created_at: u64,
-        pub metadata_cid: String,
-        pub max_supply: i128,
-        pub current_supply: i128,
-        pub milestone_plan: Option<soroban_sdk::Vec<Milestone>>,
-        pub tiers: soroban_sdk::Map<String, TicketTier>,
-        pub refund_deadline: u64,
-        pub restocking_fee: i128,
-        pub resale_cap_bps: Option<u32>,
-        pub min_sales_target: i128,
-        pub target_deadline: u64,
-        pub goal_met: bool,
-        pub custom_fee_bps: Option<u32>,
-        pub banner_cid: Option<String>,
-        pub tags: Option<soroban_sdk::Vec<String>>,
-    }
-}
+pub use crate::interfaces::{event_registry, price_oracle, pro_subscription};
 
 fn require_admin(env: &Env) -> Result<Address, TicketPaymentError> {
     let admin = get_admin(env).ok_or(TicketPaymentError::NotInitialized)?;
     admin.require_auth();
     Ok(admin)
+}
+
+/// Authorizes `caller` to manage discount codes for `event_id`.
+///
+/// The event must exist in the registry (`EventNotFound` otherwise). The caller
+/// must sign and be either the platform admin or that event's organizer
+/// (`NotEventOrganizer` otherwise) — same registry lookup as `set_transfer_fee`.
+fn require_admin_or_event_organizer(
+    env: &Env,
+    caller: &Address,
+    event_id: &String,
+) -> Result<(), TicketPaymentError> {
+    let admin = get_admin(env).ok_or(TicketPaymentError::NotInitialized)?;
+
+    let registry_client = event_registry::Client::new(env, &get_event_registry(env));
+    let event_info = match registry_client.try_get_event(event_id) {
+        Ok(Ok(Some(info))) => info,
+        _ => return Err(TicketPaymentError::EventNotFound),
+    };
+
+    if *caller != admin && *caller != event_info.organizer_address {
+        return Err(TicketPaymentError::NotEventOrganizer);
+    }
+    caller.require_auth();
+    Ok(())
+}
+
+fn event_accepts_token(
+    env: &Env,
+    event_info: &event_registry::EventInfo,
+    token_address: &Address,
+) -> bool {
+    if event_info.use_global_whitelist || event_info.accepted_tokens.is_empty() {
+        is_token_whitelisted(env, token_address)
+    } else {
+        event_info.accepted_tokens.contains(token_address)
+    }
+}
+
+fn get_scheduled_price(
+    schedules: &soroban_sdk::Vec<crate::types::PriceSchedule>,
+    current_time: u64,
+    final_price: i128,
+) -> i128 {
+    for s in schedules.iter() {
+        if s.valid_until > current_time {
+            return s.price;
+        }
+    }
+    final_price
 }
 
 #[contract]
@@ -207,6 +145,7 @@ impl TicketPaymentContract {
         set_platform_wallet(&env, platform_wallet.clone());
         set_event_registry(&env, event_registry.clone());
         set_initialized(&env, true);
+        bump_config(&env);
 
         // Whitelist USDC by default
         add_token_to_whitelist(&env, &usdc_token);
@@ -222,6 +161,15 @@ impl TicketPaymentContract {
         );
 
         Ok(())
+    }
+
+    /// Returns the version of the contract as a String.
+    ///
+    /// The version is sourced from the package version at compile time via `env!("CARGO_PKG_VERSION")`.
+    /// This allows verification of which build is deployed at a given contract address without
+    /// diffing WASM hashes.
+    pub fn version(_env: Env) -> String {
+        String::from_str(&_env, env!("CARGO_PKG_VERSION"))
     }
 
     /// Pauses or resumes the contract. Only callable by the multi-sig admin.
@@ -241,6 +189,8 @@ impl TicketPaymentContract {
     }
 
     /// Returns the current paused state of the contract.
+    ///
+    /// Deprecated: use is_paused instead. Kept for backward compatibility.
     pub fn get_is_paused(env: Env) -> bool {
         is_paused(&env)
     }
@@ -250,7 +200,20 @@ impl TicketPaymentContract {
         is_paused(&env)
     }
 
-    /// Sets or clears a dispute for an event.
+    /// Sets or clears an admin dispute override for an event.
+    ///
+    /// This persists an admin-controlled override flag in contract storage
+    /// (`DataKey::EventDisputeOverride(event_id)`): calling with `disputed = true`
+    /// sets the flag and calling with `disputed = false` clears it. The
+    /// `DisputeStatusChanged` event is emitted on every call so indexers can
+    /// track the override state.
+    ///
+    /// The override is combined with the `event_registry` dispute flow:
+    /// [`Self::is_event_disputed`] returns `true` when either the override is
+    /// set or the registry reports an `Open`/`Voting` dispute. This means an
+    /// admin override takes effect immediately for anything gated on
+    /// `is_event_disputed` (refund cascades, withdrawals), while registry
+    /// disputes continue to be honored independently.
     pub fn set_event_dispute(
         env: Env,
         event_id: String,
@@ -258,7 +221,11 @@ impl TicketPaymentContract {
     ) -> Result<(), TicketPaymentError> {
         require_admin(&env)?;
 
-        set_event_dispute_status(&env, event_id.clone(), disputed);
+        if disputed {
+            crate::storage::set_event_dispute_override(&env, &event_id, true);
+        } else {
+            crate::storage::clear_event_dispute_override(&env, &event_id);
+        }
 
         env.events().publish(
             (AgoraEvent::DisputeStatusChanged,),
@@ -273,10 +240,166 @@ impl TicketPaymentContract {
     }
 
     /// Returns if an event is currently disputed.
+    ///
+    /// Returns `true` if the admin override flag set via
+    /// [`Self::set_event_dispute`] is active, or if the `event_registry`
+    /// reports an `Open` or `Voting` dispute for the event.
     pub fn is_event_disputed(env: Env, event_id: String) -> bool {
-        is_event_disputed(&env, event_id)
+        if crate::storage::get_event_dispute_override(&env, &event_id) {
+            return true;
+        }
+
+        let event_registry_addr = get_event_registry(&env);
+        let registry_client = event_registry::Client::new(&env, &event_registry_addr);
+        if let Ok(Ok(Some(dispute))) = registry_client.try_get_dispute(&event_id) {
+            matches!(dispute.status, event_registry::DisputeStatus::Open)
+                || matches!(dispute.status, event_registry::DisputeStatus::Voting)
+        } else {
+            false
+        }
     }
 
+    /// Creates a limited-time discount code for an event.
+    ///
+    /// Callable by the platform admin or by the organizer of `event_id`
+    /// (looked up through the event registry); `caller` must sign.
+    /// Returns `EventNotFound` if the event does not exist and
+    /// `NotEventOrganizer` if `caller` is neither admin nor the organizer.
+    ///
+    /// Validation, in order:
+    /// - `percentage` must be in `1..=100`, otherwise `InvalidDiscountPercent`.
+    /// - `expires_at` must be strictly after the current ledger timestamp, otherwise
+    ///   `DiscountExpired` (a code created already expired could never be redeemed).
+    /// - `max_uses` must be greater than zero, otherwise `InvalidDiscountMaxUses`.
+    pub fn create_discount_code(
+        env: Env,
+        caller: Address,
+        event_id: String,
+        code: String,
+        percentage: u32,
+        expires_at: u64,
+        max_uses: u32,
+    ) -> Result<(), TicketPaymentError> {
+        require_admin_or_event_organizer(&env, &caller, &event_id)?;
+        if percentage == 0 || percentage > 100 {
+            return Err(TicketPaymentError::InvalidDiscountPercent);
+        }
+        if expires_at <= env.ledger().timestamp() {
+            return Err(TicketPaymentError::DiscountExpired);
+        }
+        if max_uses == 0 {
+            return Err(TicketPaymentError::InvalidDiscountMaxUses);
+        }
+        set_discount_code(
+            &env,
+            event_id,
+            code,
+            &DiscountData {
+                percentage,
+                expires_at,
+                max_uses,
+                current_uses: 0,
+            },
+        );
+        Ok(())
+    }
+
+    /// Deactivates (removes) a per-event discount code, e.g. after it leaked.
+    ///
+    /// Same authorization as `create_discount_code` (admin or event organizer).
+    /// A purchase using the code afterwards fails with `InvalidDiscountCode`,
+    /// exactly like an unknown code. Other codes for the event are untouched.
+    /// Returns `InvalidDiscountCode` if the code does not exist.
+    /// Emits `DiscountCodeDeactivated` for the backend indexer.
+    pub fn deactivate_discount_code(
+        env: Env,
+        caller: Address,
+        event_id: String,
+        code: String,
+    ) -> Result<(), TicketPaymentError> {
+        require_admin_or_event_organizer(&env, &caller, &event_id)?;
+        if get_discount_code(&env, &event_id, &code).is_none() {
+            return Err(TicketPaymentError::InvalidDiscountCode);
+        }
+        remove_discount_code(&env, &event_id, &code);
+        env.events().publish(
+            (AgoraEvent::DiscountCodeDeactivated,),
+            DiscountCodeDeactivatedEvent {
+                event_id,
+                code,
+                deactivated_by: caller,
+                timestamp: env.ledger().timestamp(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Returns the discount data for a given event and code, if it exists.
+    pub fn get_discount_code(env: Env, event_id: String, code: String) -> Option<DiscountData> {
+        get_discount_code(&env, &event_id, &code)
+    }
+
+    /// Sets the maximum number of tickets a single wallet may purchase for an event.
+    /// A value of 0 disables the limit. Only callable by the event organizer.
+    ///
+    /// Emits `MaxTicketsPerWalletUpdated` with the previous and new limit so
+    /// off-chain consumers can invalidate any cached per-wallet limit.
+    pub fn set_max_tickets_per_wallet(
+        env: Env,
+        event_id: String,
+        max_tickets_per_wallet: u32,
+    ) -> Result<(), TicketPaymentError> {
+        let event_registry_addr = get_event_registry(&env);
+        let registry_client = event_registry::Client::new(&env, &event_registry_addr);
+        let event_info = registry_client
+            .try_get_event(&event_id)
+            .ok()
+            .and_then(|r| r.ok())
+            .flatten()
+            .ok_or(TicketPaymentError::EventNotFound)?;
+
+        let organizer = event_info.organizer_address;
+        organizer.require_auth();
+
+        // Read the limit currently in effect before overwriting it so the
+        // event carries both sides of the change (0 = unlimited / never set).
+        let old_limit = crate::storage::get_max_tickets_per_wallet(&env, event_id.clone());
+        crate::storage::set_max_tickets_per_wallet(&env, event_id.clone(), max_tickets_per_wallet);
+
+        #[allow(deprecated)]
+        env.events().publish(
+            (AgoraEvent::MaxTicketsPerWalletUpdated,),
+            MaxTicketsPerWalletUpdatedEvent {
+                event_id,
+                old_limit,
+                new_limit: max_tickets_per_wallet,
+                updated_by: organizer,
+                timestamp: env.ledger().timestamp(),
+            },
+        );
+
+        Ok(())
+    }
+
+    /// Returns the per-wallet ticket limit for an event (0 means no limit).
+    pub fn get_max_tickets_per_wallet(env: Env, event_id: String) -> u32 {
+        crate::storage::get_max_tickets_per_wallet(&env, event_id)
+    }
+
+    /// Upgrades the contract WASM to a new hash. Only callable by the admin.
+    ///
+    /// After the upgrade, the function performs post-upgrade state verification
+    /// to ensure that critical persistent storage keys are still present.
+    /// If any key is missing, a `ContractVerificationFailed` event is emitted for each.
+    ///
+    /// # Arguments
+    /// * `new_wasm_hash` - The 32-byte WASM hash of the replacement contract.
+    ///
+    /// # Authorization
+    /// Requires the contract admin to have signed the transaction.
+    ///
+    /// # Panics
+    /// Panics if the admin has not been set (contract not initialized).
     pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) {
         require_admin(&env).expect("Admin not set");
 
@@ -377,12 +500,12 @@ impl TicketPaymentContract {
         let mut proposal =
             get_proposal(&env, proposal_id).ok_or(TicketPaymentError::InvalidProposal)?;
 
-        if proposal.status != ProposalStatus::Pending {
-            return Err(TicketPaymentError::ProposalNotActive);
-        }
-
         if env.ledger().timestamp() > proposal.expires_at {
             return Err(TicketPaymentError::ProposalExpired);
+        }
+
+        if proposal.status != ProposalStatus::Pending {
+            return Err(TicketPaymentError::ProposalNotActive);
         }
 
         if proposal.voters.contains(&voter) {
@@ -415,14 +538,14 @@ impl TicketPaymentContract {
         let mut proposal =
             get_proposal(&env, proposal_id).ok_or(TicketPaymentError::InvalidProposal)?;
 
-        if proposal.status != ProposalStatus::Pending {
-            return Err(TicketPaymentError::ProposalNotActive);
-        }
-
         let current_time = env.ledger().timestamp();
 
         if current_time > proposal.expires_at {
             return Err(TicketPaymentError::ProposalExpired);
+        }
+
+        if proposal.status != ProposalStatus::Pending {
+            return Err(TicketPaymentError::ProposalNotActive);
         }
 
         // 48 hours = 48 * 60 * 60 = 172800 seconds
@@ -464,10 +587,15 @@ impl TicketPaymentContract {
                 set_withdrawal_cap(&env, token.clone(), *cap);
             }
             ParameterChange::UpdateSlippage(bps) => {
+                let old_bps = get_slippage_bps(&env);
                 set_slippage_bps(&env, *bps)?;
+                emit_slippage_updated(&env, old_bps, *bps);
             }
             ParameterChange::UpdateTransferFee(event_id, fee) => {
                 set_transfer_fee(&env, event_id.clone(), *fee);
+            }
+            ParameterChange::EscrowWithdrawal(_event_id, _amount) => {
+                return Err(TicketPaymentError::InvalidPaymentStatus);
             }
         }
 
@@ -486,14 +614,36 @@ impl TicketPaymentContract {
         Ok(())
     }
 
+    /// Returns true if the given token address is on the global payment whitelist.
+    ///
+    /// # Arguments
+    /// * `token` - The token contract address to check.
     pub fn is_token_allowed(env: Env, token: Address) -> bool {
         is_token_whitelisted(&env, &token)
     }
 
     /// Sets the oracle contract address. Only callable by admin.
+    ///
+    /// The contract's own address is rejected, since it cannot serve prices.
+    /// Emits [`AgoraEvent::OracleUpdated`] with the previous and new oracle.
     pub fn set_oracle(env: Env, oracle_address: Address) -> Result<(), TicketPaymentError> {
         require_admin(&env)?;
+        if oracle_address == env.current_contract_address() {
+            return Err(TicketPaymentError::InvalidAddress);
+        }
+
+        let old_oracle = get_oracle_address(&env);
         set_oracle_address(&env, &oracle_address);
+
+        #[allow(deprecated)]
+        env.events().publish(
+            (AgoraEvent::OracleUpdated,),
+            OracleUpdatedEvent {
+                old_oracle,
+                new_oracle: oracle_address,
+                timestamp: env.ledger().timestamp(),
+            },
+        );
         Ok(())
     }
 
@@ -510,7 +660,21 @@ impl TicketPaymentContract {
         get_slippage_bps(&env)
     }
 
+    /// Sets the maximum allowable slippage basis points (must be <= 500). Only callable by admin.
+    ///
+    /// Emits [`AgoraEvent::SlippageUpdated`] after the value is stored.
+    pub fn set_slippage(env: Env, bps: u32) -> Result<(), TicketPaymentError> {
+        let admin = get_admin(&env).ok_or(TicketPaymentError::NotInitialized)?;
+        admin.require_auth();
+        let old_bps = get_slippage_bps(&env);
+        set_slippage_bps(&env, bps)?;
+        emit_slippage_updated(&env, old_bps, bps);
+        Ok(())
+    }
+
     /// Processes a payment for an event ticket.
+    /// The buyer pays for the ticket, but the ticket is owned by the recipient.
+    /// If recipient is None, the buyer is also the owner.
     #[allow(clippy::too_many_arguments)]
     pub fn process_payment(
         env: Env,
@@ -518,11 +682,12 @@ impl TicketPaymentContract {
         event_id: String,
         ticket_tier_id: String,
         buyer_address: Address,
+        recipient_address: Option<Address>, // Optional recipient; defaults to buyer if None
         token_address: Address,
         amount: i128, // price for ONE ticket
         quantity: u32,
-        code_preimage: Option<Bytes>,
-        referrer: Option<Address>,
+        options: PurchaseOptions,
+        validation_hash: BytesN<32>,
     ) -> Result<String, TicketPaymentError> {
         if !is_initialized(&env) {
             panic!("Contract not initialized");
@@ -532,18 +697,28 @@ impl TicketPaymentContract {
         }
         buyer_address.require_auth();
 
-        if let Some(ref ref_addr) = referrer {
+        // Guard against double-minting: reject if this payment_id was already processed.
+        if get_payment(&env, payment_id.clone()).is_some() {
+            return Err(TicketPaymentError::PaymentAlreadyExists);
+        }
+
+        // Determine the actual owner of the ticket (recipient or buyer)
+        let owner_address = recipient_address.unwrap_or_else(|| buyer_address.clone());
+
+        let affiliate_addr_opt = options.affiliate_address.clone().or_else(|| options.referrer.clone());
+
+        if let Some(ref ref_addr) = affiliate_addr_opt {
             if ref_addr == &buyer_address {
                 return Err(TicketPaymentError::SelfReferralNotAllowed);
             }
         }
 
-        if amount <= 0 {
-            panic!("Amount must be positive");
+        if amount < 0 {
+            return Err(TicketPaymentError::InvalidAmount);
         }
 
         if quantity == 0 {
-            panic!("Quantity must be positive");
+            return Err(TicketPaymentError::InvalidAmount);
         }
 
         if !is_token_whitelisted(&env, &token_address) {
@@ -573,7 +748,7 @@ impl TicketPaymentContract {
         };
 
         // Optionally apply a discount code (10% off) on top of the promo price
-        let (effective_total, discount_code_hash) = if let Some(preimage) = code_preimage {
+        let (effective_total, discount_code_hash) = if let Some(preimage) = options.code_preimage {
             let hash: soroban_sdk::BytesN<32> = env.crypto().sha256(&preimage).into();
             if !is_discount_hash_valid(&env, &hash) {
                 return Err(TicketPaymentError::InvalidDiscountCode);
@@ -590,7 +765,33 @@ impl TicketPaymentContract {
         } else {
             (after_promo, None)
         };
-        // 1. Query Event Registry for event info and check inventory
+
+        // Optionally apply a per-event limited-time discount code on top of the promo price
+        let (effective_total, applied_discount_code) = if let Some(ref code) = options.discount_code
+        {
+            let mut data = get_discount_code(&env, &event_id, code)
+                .ok_or(TicketPaymentError::InvalidDiscountCode)?;
+            if env.ledger().timestamp() > data.expires_at {
+                return Err(TicketPaymentError::DiscountExpired);
+            }
+            if data.current_uses >= data.max_uses {
+                return Err(if data.max_uses == 1 {
+                    TicketPaymentError::DiscountCodeUsed
+                } else {
+                    TicketPaymentError::DiscountMaxUsesReached
+                });
+            }
+            let discounted = effective_total
+                .checked_mul((100 - data.percentage) as i128)
+                .and_then(|v| v.checked_div(100))
+                .ok_or(TicketPaymentError::ArithmeticError)?;
+            data.current_uses += 1;
+            set_discount_code(&env, event_id.clone(), code.clone(), &data);
+            (discounted, Some(code.clone()))
+        } else {
+            (effective_total, None)
+        };
+
         let event_registry_addr = get_event_registry(&env);
         let registry_client = event_registry::Client::new(&env, &event_registry_addr);
 
@@ -604,6 +805,35 @@ impl TicketPaymentContract {
             || matches!(event_info.status, event_registry::EventStatus::Cancelled)
         {
             return Err(TicketPaymentError::EventInactive);
+        }
+
+        if !event_accepts_token(&env, &event_info, &token_address) {
+            return Err(TicketPaymentError::TokenNotWhitelisted);
+        }
+
+        // Block sales if the event has been locally cancelled for refunds
+        if crate::storage::is_event_cancelled_for_refund(&env, &event_id) {
+            return Err(TicketPaymentError::EventCancelled);
+        }
+
+        // Enforce the organizer's optional per-wallet purchase limit
+        let max_tickets_per_wallet =
+            crate::storage::get_max_tickets_per_wallet(&env, event_id.clone());
+        if max_tickets_per_wallet > 0 {
+            let wallet_count =
+                crate::storage::get_wallet_ticket_count(&env, event_id.clone(), &buyer_address);
+            let new_wallet_count = wallet_count
+                .checked_add(quantity)
+                .ok_or(TicketPaymentError::ArithmeticError)?;
+            if new_wallet_count > max_tickets_per_wallet {
+                return Err(TicketPaymentError::WalletLimitExceeded);
+            }
+            crate::storage::set_wallet_ticket_count(
+                &env,
+                event_id.clone(),
+                &buyer_address,
+                new_wallet_count,
+            );
         }
 
         let tier = event_info
@@ -624,7 +854,11 @@ impl TicketPaymentContract {
                 .and_then(|v| v.checked_div(1_0000000))
                 .ok_or(TicketPaymentError::ArithmeticError)?;
 
-            let bps = get_slippage_bps(&env) as i128;
+            let bps_u32 = get_slippage_bps(&env);
+            if bps_u32 > crate::storage::MAX_ALLOWED_SLIPPAGE_BPS {
+                return Err(TicketPaymentError::InvalidSlippageBps);
+            }
+            let bps = bps_u32 as i128;
             let min_amount = expected
                 .checked_mul(MAX_BPS as i128 - bps)
                 .and_then(|v| v.checked_div(MAX_BPS as i128))
@@ -639,7 +873,9 @@ impl TicketPaymentContract {
             }
         } else {
             // ── Exact token-price matching (existing behaviour) ───────────
-            let mut active_price = tier.price;
+            let schedules: soroban_sdk::Vec<crate::types::PriceSchedule> =
+                soroban_sdk::Vec::new(&env);
+            let mut active_price = get_scheduled_price(&schedules, current_time, tier.price);
 
             if tier.early_bird_deadline > 0 && current_time <= tier.early_bird_deadline {
                 active_price = tier.early_bird_price;
@@ -669,9 +905,26 @@ impl TicketPaymentContract {
         }
 
         // 2. Calculate platform fee
-        let fee_bps = event_info
-            .custom_fee_bps
-            .unwrap_or(event_info.platform_fee_percent);
+        // Check if organizer is a pro member - if so, platform fee is 0%
+        let organizer_address = event_info.organizer_address.clone();
+        let is_pro = if let Some(pro_contract_addr) = get_pro_subscription_contract(&env) {
+            let pro_client = pro_subscription::ProSubscriptionClient::new(&env, &pro_contract_addr);
+            pro_client
+                .try_is_pro_member(&organizer_address)
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or(false)
+        } else {
+            false
+        };
+
+        let fee_bps = if is_pro {
+            0u32 // Pro members pay 0% platform fee
+        } else {
+            event_info
+                .custom_fee_bps
+                .unwrap_or(event_info.platform_fee_percent)
+        };
 
         let mut total_platform_fee = effective_total
             .checked_mul(fee_bps as i128)
@@ -710,20 +963,29 @@ impl TicketPaymentContract {
             .checked_sub(total_platform_fee)
             .ok_or(TicketPaymentError::ArithmeticError)?;
 
-        let referral_reward = if referrer.is_some() {
+        let referral_reward = if let Some(ref ref_addr) = affiliate_addr_opt {
+            // Use affiliate-specific rate if registered; otherwise fall back to 20% of platform fee.
+            let rate_bps =
+                crate::storage::get_affiliate_rate(&env, &event_id, ref_addr).unwrap_or(2000u32); // default: 20% = 2000 bps
             let reward = total_platform_fee
-                .checked_mul(20)
-                .and_then(|v| v.checked_div(100))
-                .ok_or(TicketPaymentError::ArithmeticError)?; // 20%
-                                                              // Cap: referral reward must never exceed the remaining platform fee.
+                .checked_mul(rate_bps as i128)
+                .and_then(|v| v.checked_div(MAX_BPS as i128))
+                .ok_or(TicketPaymentError::ArithmeticError)?;
+            // Cap: referral reward must never exceed the remaining platform fee.
             let reward = core::cmp::min(reward, total_platform_fee);
             total_platform_fee = total_platform_fee
                 .checked_sub(reward)
                 .ok_or(TicketPaymentError::ArithmeticError)?;
-            reward
+
+            // Cap: referral reward must never exceed the remaining organizer amount
+            core::cmp::min(reward, total_organizer_amount)
         } else {
             0
         };
+
+        let total_organizer_amount = total_organizer_amount
+            .checked_sub(referral_reward)
+            .ok_or(TicketPaymentError::ArithmeticError)?;
 
         // 3. Transfer tokens to contract (escrow)
         let token_client = token::Client::new(&env, &token_address);
@@ -756,8 +1018,8 @@ impl TicketPaymentContract {
             return Err(TicketPaymentError::TransferVerificationFailed);
         }
 
-        // Transfer referral reward if applicable
-        if let Some(ref ref_addr) = referrer {
+        // Transfer referral / affiliate commission if applicable
+        if let Some(ref ref_addr) = affiliate_addr_opt {
             if referral_reward > 0 {
                 token_client.transfer(&contract_address, ref_addr, &referral_reward);
             }
@@ -781,7 +1043,14 @@ impl TicketPaymentContract {
         }
 
         // 6. Increment inventory after successful payment
-        registry_client.increment_inventory(&event_id, &ticket_tier_id, &quantity);
+        // Use owner_address (recipient) for inventory tracking, not buyer_address
+        registry_client.increment_inventory(
+            &event_id,
+            &ticket_tier_id,
+            &owner_address,
+            &quantity,
+            &token_address,
+        );
 
         // 7. Create payment records for each individual ticket
         let quantity_i128 = quantity as i128;
@@ -789,6 +1058,9 @@ impl TicketPaymentContract {
             .checked_div(quantity_i128)
             .ok_or(TicketPaymentError::ArithmeticError)?;
         let organizer_amount_per_ticket = total_organizer_amount
+            .checked_div(quantity_i128)
+            .ok_or(TicketPaymentError::ArithmeticError)?;
+        let referral_amount_per_ticket = referral_reward
             .checked_div(quantity_i128)
             .ok_or(TicketPaymentError::ArithmeticError)?;
         let created_at = env.ledger().timestamp();
@@ -814,7 +1086,9 @@ impl TicketPaymentContract {
                 payment_id: sub_payment_id.clone(),
                 event_id: event_id.clone(),
                 buyer_address: buyer_address.clone(),
+                owner_address: owner_address.clone(), // Ticket owner (recipient)
                 ticket_tier_id: ticket_tier_id.clone(),
+                token_address: token_address.clone(),
                 amount,
                 platform_fee: platform_fee_per_ticket,
                 organizer_amount: organizer_amount_per_ticket,
@@ -823,9 +1097,19 @@ impl TicketPaymentContract {
                 created_at,
                 confirmed_at: None,
                 refunded_amount: 0,
+                is_soulbound: false,
+                last_checked_in_at: 0,
+                referral_amount: referral_amount_per_ticket,
+                referrer: affiliate_addr_opt.clone(),
             };
 
             store_payment(&env, payment);
+            store_validation_hash(&env, &sub_payment_id, &validation_hash);
+
+            // Assign the numeric ticket id used by request_refund and
+            // bulk_check_in_tickets to this payment record.
+            let ticket_id = next_ticket_id(&env);
+            set_ticket_payment_id(&env, ticket_id, &sub_payment_id);
         }
 
         // 8. Emit payment event
@@ -847,6 +1131,7 @@ impl TicketPaymentContract {
             &buyer_address,
             &quantity,
             &effective_total,
+            &tier.loyalty_multiplier,
         ) {
             Ok(_) | Err(_) => {}
         }
@@ -865,6 +1150,9 @@ impl TicketPaymentContract {
                 },
             );
         }
+
+        // 9a. Note: applied_discount_code (per-event discount) is already persisted atomically above.
+        let _ = applied_discount_code;
 
         // 10. Emit global promo applied event if promo was active
         if promo_applied_bps > 0 {
@@ -885,53 +1173,134 @@ impl TicketPaymentContract {
     }
 
     /// Confirms a payment after backend verification.
-    pub fn confirm_payment(env: Env, payment_id: String, transaction_hash: String) {
+    ///
+    /// # Errors
+    /// - `PaymentNotFound`      – no record exists for `payment_id`.
+    /// - `InvalidPaymentStatus` – the payment is in a terminal state
+    ///   (`Refunded`, `Failed`, or `CheckedIn`) that cannot transition to
+    ///   `Confirmed`.
+    ///
+    /// Already-`Confirmed` payments are handled idempotently: `Ok(())` is
+    /// returned immediately without mutating storage or emitting a spurious
+    /// `PaymentStatusChanged` event.
+    pub fn confirm_payment(
+        env: Env,
+        payment_id: String,
+        transaction_hash: String,
+    ) -> Result<(), TicketPaymentError> {
         if !is_initialized(&env) {
             panic!("Contract not initialized");
         }
-        require_admin(&env).expect("Admin not set");
-        if let Some(mut payment) = get_payment(&env, payment_id.clone()) {
-            let old_status = payment.status.clone();
-            payment.status = PaymentStatus::Confirmed;
-            payment.confirmed_at = Some(env.ledger().timestamp());
-            payment.transaction_hash = transaction_hash.clone();
+        require_admin(&env)?;
 
-            // Update payment in storage
-            let key = DataKey::Payment(payment_id.clone());
-            env.storage().persistent().set(&key, &payment);
+        let mut payment =
+            get_payment(&env, payment_id.clone()).ok_or(TicketPaymentError::PaymentNotFound)?;
 
-            // Update status index
-            if old_status != PaymentStatus::Confirmed {
-                crate::storage::update_payment_status_index(
-                    &env,
-                    payment.event_id.clone(),
-                    old_status.clone(),
-                    PaymentStatus::Confirmed,
-                    payment_id.clone(),
-                );
-            }
+        let old_status = payment.status.clone();
+
+        // Idempotent: already confirmed → no-op.
+        if old_status == PaymentStatus::Confirmed {
+            return Ok(());
         }
 
-        // Emit confirmation event
+        // Only Pending may transition to Confirmed.
+        if old_status != PaymentStatus::Pending {
+            return Err(TicketPaymentError::InvalidPaymentStatus);
+        }
+
+        payment.status = PaymentStatus::Confirmed;
+        payment.confirmed_at = Some(env.ledger().timestamp());
+        payment.transaction_hash = transaction_hash.clone();
+
+        let key = DataKey::Payment(payment_id.clone());
+        env.storage().persistent().set(&key, &payment);
+
+        crate::storage::update_payment_status_index(
+            &env,
+            payment.event_id.clone(),
+            old_status.clone(),
+            PaymentStatus::Confirmed,
+            payment_id.clone(),
+        );
+
         #[allow(deprecated)]
         env.events().publish(
             (AgoraEvent::PaymentStatusChanged,),
             PaymentStatusChangedEvent {
                 payment_id: payment_id.clone(),
-                old_status: PaymentStatus::Pending,
+                old_status,
                 new_status: PaymentStatus::Confirmed,
                 transaction_hash: transaction_hash.clone(),
                 timestamp: env.ledger().timestamp(),
             },
         );
+
+        Ok(())
     }
 
+    /// Requests a refund for a specific payment on behalf of the ticket buyer.
+    ///
+    /// # Arguments
+    /// * `payment_id` - The unique payment identifier to refund.
+    ///
+    /// # Errors
+    /// Returns `PaymentNotFound` if no matching payment record exists.
+    /// Returns `TicketNotRefundable` if the tier is not marked refundable.
+    /// Returns `RefundDeadlinePassed` if the refund window has closed.
+    /// Returns `InvalidPaymentStatus` if the payment is not in a refundable state.
     pub fn request_guest_refund(env: Env, payment_id: String) -> Result<(), TicketPaymentError> {
         if !is_initialized(&env) {
             panic!("Contract not initialized");
         }
         if is_paused(&env) {
             return Err(TicketPaymentError::ContractPaused);
+        }
+
+        Self::internal_refund(env, payment_id)
+    }
+
+    /// Requests a refund for a ticket identified by a numeric ticket_id.
+    ///
+    /// Fails with `RefundDeadlinePassed` if the current timestamp exceeds the event's
+    /// `refund_deadline`. Also fails if the ticket has already been used (checked-in)
+    /// or refunded. On success, transfers `amount - restocking_fee` back to the buyer
+    /// and marks the ticket as `Refunded`.
+    pub fn request_refund(env: Env, ticket_id: u64) -> Result<(), TicketPaymentError> {
+        if !is_initialized(&env) {
+            panic!("Contract not initialized");
+        }
+        if is_paused(&env) {
+            return Err(TicketPaymentError::ContractPaused);
+        }
+
+        let payment_id =
+            get_ticket_payment_id(&env, ticket_id).ok_or(TicketPaymentError::PaymentNotFound)?;
+
+        let payment =
+            get_payment(&env, payment_id.clone()).ok_or(TicketPaymentError::PaymentNotFound)?;
+
+        // Reject if ticket is already used (checked-in) or already refunded
+        if payment.status == PaymentStatus::CheckedIn {
+            return Err(TicketPaymentError::TicketAlreadyUsed);
+        }
+        if payment.status == PaymentStatus::Refunded {
+            return Err(TicketPaymentError::InvalidPaymentStatus);
+        }
+
+        // Verify refund deadline
+        let event_registry_addr = get_event_registry(&env);
+        let registry_client = event_registry::Client::new(&env, &event_registry_addr);
+        let event_info = match registry_client.try_get_event(&payment.event_id) {
+            Ok(Ok(Some(info))) => info,
+            _ => return Err(TicketPaymentError::EventNotFound),
+        };
+
+        let is_cancelled = matches!(event_info.status, event_registry::EventStatus::Cancelled);
+        if !is_cancelled
+            && event_info.refund_deadline > 0
+            && env.ledger().timestamp() > event_info.refund_deadline
+        {
+            return Err(TicketPaymentError::RefundDeadlinePassed);
         }
 
         Self::internal_refund(env, payment_id)
@@ -995,6 +1364,20 @@ impl TicketPaymentContract {
             _ => return Err(TicketPaymentError::EventNotFound),
         };
 
+        // Block refunds if a dispute is Open or Voting
+        if let Some(dispute) = registry_client
+            .try_get_dispute(&payment.event_id)
+            .ok()
+            .and_then(|r| r.ok())
+            .flatten()
+        {
+            if matches!(dispute.status, event_registry::DisputeStatus::Open)
+                || matches!(dispute.status, event_registry::DisputeStatus::Voting)
+            {
+                return Err(TicketPaymentError::EventDisputed);
+            }
+        }
+
         let tier = event_info
             .tiers
             .get(payment.ticket_tier_id.clone())
@@ -1038,7 +1421,11 @@ impl TicketPaymentContract {
             .ok_or(TicketPaymentError::ArithmeticError)?;
 
         // Return ticket to inventory (increments available inventory)
-        registry_client.decrement_inventory(&payment.event_id, &payment.ticket_tier_id);
+        registry_client.decrement_inventory(
+            &payment.event_id,
+            &payment.ticket_tier_id,
+            &payment.buyer_address,
+        );
 
         let old_status = payment.status.clone();
         payment.status = PaymentStatus::Refunded;
@@ -1047,6 +1434,10 @@ impl TicketPaymentContract {
         // Update payment in storage
         let key = DataKey::Payment(payment_id.clone());
         env.storage().persistent().set(&key, &payment);
+
+        // A refunded ticket no longer exists: cancel any active resale
+        // listing so indexers and the marketplace stop showing it (#1961).
+        crate::resale::cancel_active_listing(&env, payment_id.clone());
 
         // Update status index
         if old_status != PaymentStatus::Refunded {
@@ -1061,8 +1452,7 @@ impl TicketPaymentContract {
 
         // Process token transfer
         if refund_amount > 0 {
-            let token_address = crate::storage::get_usdc_token(&env);
-            token::Client::new(&env, &token_address).transfer(
+            token::Client::new(&env, &payment.token_address).transfer(
                 &env.current_contract_address(),
                 &payment.buyer_address,
                 &refund_amount,
@@ -1086,11 +1476,7 @@ impl TicketPaymentContract {
         );
 
         subtract_from_active_escrow_total(&env, refund_amount);
-        subtract_from_active_escrow_by_token(
-            &env,
-            crate::storage::get_usdc_token(&env),
-            refund_amount,
-        );
+        subtract_from_active_escrow_by_token(&env, payment.token_address.clone(), refund_amount);
 
         // Clear escrow record if both amounts are now zero (fully refunded event)
         let updated_balance = get_event_balance(&env, payment.event_id.clone());
@@ -1114,6 +1500,10 @@ impl TicketPaymentContract {
 
         Ok(())
     }
+    /// Returns the full payment record for a given payment ID, or `None` if not found.
+    ///
+    /// # Arguments
+    /// * `payment_id` - The unique payment identifier to look up.
     pub fn get_payment_status(env: Env, payment_id: String) -> Option<Payment> {
         get_payment(&env, payment_id)
     }
@@ -1215,6 +1605,7 @@ impl TicketPaymentContract {
         scanner: Address,
         _series_id: Option<String>,
         _pass_holder: Option<Address>,
+        raw_secret: Bytes,
     ) -> Result<(), TicketPaymentError> {
         if !is_initialized(&env) {
             panic!("Contract not initialized");
@@ -1242,26 +1633,177 @@ impl TicketPaymentContract {
             return Err(TicketPaymentError::TicketAlreadyUsed);
         }
 
+        // Verify the raw secret matches the stored validation hash
+        if !verify_secret(&env, &payment_id, &raw_secret) {
+            return Err(TicketPaymentError::InvalidSecret);
+        }
+
         let registry_client = event_registry::Client::new(&env, &get_event_registry(&env));
-        if !registry_client.is_scanner_authorized(&payment.event_id, &scanner) {
+
+        // Check if the event has ended (prevent check-ins after end_time)
+        let event_info = registry_client
+            .try_get_event(&payment.event_id)
+            .ok()
+            .and_then(|r| r.ok())
+            .flatten()
+            .ok_or(TicketPaymentError::EventNotFound)?;
+
+        // Allow organizer OR an authorized scanner.
+        let is_organizer = scanner == event_info.organizer_address;
+        let is_scanner = registry_client.is_scanner_authorized(&payment.event_id, &scanner);
+        if !is_organizer && !is_scanner {
             return Err(TicketPaymentError::UnauthorizedScanner);
         }
 
-        payment.status = PaymentStatus::CheckedIn;
-        payment.confirmed_at = Some(env.ledger().timestamp());
-        store_payment(&env, payment);
+        let current_time = env.ledger().timestamp();
+        if event_info.end_time > 0 && current_time > event_info.end_time {
+            return Err(TicketPaymentError::EventEnded);
+        }
 
-        // env.events().publish(
-        //     (AgoraEvent::TicketCheckedIn,),
-        //     crate::events::TicketCheckedInEvent {
-        //             payment_id,
-        //             // event_id: payment.event_id.clone(),
-        //             scanner,
-        //             timestamp: env.ledger().timestamp(),
-        //         },
-        // );
+        payment.status = PaymentStatus::CheckedIn;
+        payment.last_checked_in_at = current_time;
+        store_payment(&env, payment.clone());
+
+        #[allow(deprecated)]
+        env.events().publish(
+            (AgoraEvent::TicketCheckedIn,),
+            TicketCheckedInEvent {
+                payment_id: payment_id.clone(),
+                event_id: payment.event_id.clone(),
+                attendee: payment.buyer_address.clone(),
+                scanner,
+                timestamp: current_time,
+            },
+        );
+
+        // Automatically mint POAP NFT for attendee upon successful check-in
+        if !is_poap_minted_storage(&env, &payment_id) {
+            mark_poap_minted(&env, payment_id.clone(), &payment.buyer_address);
+            #[allow(deprecated)]
+            env.events().publish(
+                (AgoraEvent::PoapMinted,),
+                PoapMintedEvent {
+                    payment_id,
+                    event_id: payment.event_id,
+                    attendee: payment.buyer_address,
+                    timestamp: current_time,
+                },
+            );
+        }
 
         Ok(())
+    }
+
+    /// Validates a batch of tickets for check-in in a single call.
+    ///
+    /// `ticket_ids[i]` is the numeric ticket id and `validation_hashes[i]` is the
+    /// SHA-256 validation hash presented for that ticket. This is a read-only
+    /// helper: it never mutates state, so gate software can pre-validate a whole
+    /// batch cheaply before submitting individual `check_in` calls (one ledger
+    /// round-trip instead of N).
+    ///
+    /// The batch is bounded by [`MAX_BATCH_SIZE`]. An empty batch is rejected
+    /// with [`TicketPaymentError::EmptyBatch`], an oversized batch with
+    /// [`TicketPaymentError::BatchTooLarge`], and mismatched vector lengths with
+    /// [`TicketPaymentError::InvalidAmount`] (before any lookup). Each entry is
+    /// reported independently via [`BulkCheckInStatus`] so one bad ticket does
+    /// not mask the rest of the batch.
+    pub fn bulk_check_in_tickets(
+        env: Env,
+        ticket_ids: Vec<u64>,
+        validation_hashes: Vec<BytesN<32>>,
+    ) -> Result<Vec<BulkCheckInResult>, TicketPaymentError> {
+        if !is_initialized(&env) {
+            panic!("Contract not initialized");
+        }
+        if is_paused(&env) {
+            return Err(TicketPaymentError::ContractPaused);
+        }
+
+        // ── Batch-size guard ─────────────────────────────────────────────
+        if ticket_ids.is_empty() {
+            return Err(TicketPaymentError::EmptyBatch);
+        }
+        if ticket_ids.len() > MAX_BATCH_SIZE {
+            return Err(TicketPaymentError::BatchTooLarge);
+        }
+        if ticket_ids.len() != validation_hashes.len() {
+            return Err(TicketPaymentError::InvalidAmount);
+        }
+
+        let mut results: Vec<BulkCheckInResult> = Vec::new(&env);
+
+        for i in 0..ticket_ids.len() {
+            let ticket_id = ticket_ids.get(i).unwrap();
+            let provided_hash = validation_hashes.get(i).unwrap();
+
+            let status = match get_ticket_payment_id(&env, ticket_id) {
+                None => BulkCheckInStatus::NotFound,
+                Some(payment_id) => match get_payment(&env, payment_id.clone()) {
+                    None => BulkCheckInStatus::NotFound,
+                    Some(payment) => match payment.status {
+                        PaymentStatus::CheckedIn => BulkCheckInStatus::AlreadyCheckedIn,
+                        PaymentStatus::Confirmed => match get_validation_hash(&env, &payment_id) {
+                            Some(stored) if stored == provided_hash => BulkCheckInStatus::Valid,
+                            _ => BulkCheckInStatus::InvalidSecret,
+                        },
+                        _ => BulkCheckInStatus::InvalidStatus,
+                    },
+                },
+            };
+
+            results.push_back(BulkCheckInResult { ticket_id, status });
+        }
+
+        Ok(results)
+    }
+
+
+    /// Prevents duplicate minting.
+    pub fn mint_poap(env: Env, payment_id: String) -> Result<(), TicketPaymentError> {
+        if !is_initialized(&env) {
+            return Err(TicketPaymentError::NotInitialized);
+        }
+        if is_paused(&env) {
+            return Err(TicketPaymentError::ContractPaused);
+        }
+
+        let payment =
+            get_payment(&env, payment_id.clone()).ok_or(TicketPaymentError::PaymentNotFound)?;
+
+        if payment.status != PaymentStatus::CheckedIn {
+            return Err(TicketPaymentError::InvalidPaymentStatus);
+        }
+
+        if is_poap_minted_storage(&env, &payment_id) {
+            return Err(TicketPaymentError::TicketAlreadyUsed);
+        }
+
+        let current_time = env.ledger().timestamp();
+        mark_poap_minted(&env, payment_id.clone(), &payment.buyer_address);
+
+        #[allow(deprecated)]
+        env.events().publish(
+            (AgoraEvent::PoapMinted,),
+            PoapMintedEvent {
+                payment_id,
+                event_id: payment.event_id,
+                attendee: payment.buyer_address,
+                timestamp: current_time,
+            },
+        );
+
+        Ok(())
+    }
+
+    /// Returns true if a POAP has been minted for the given payment_id.
+    pub fn is_poap_minted(env: Env, payment_id: String) -> bool {
+        is_poap_minted_storage(&env, &payment_id)
+    }
+
+    /// Returns all POAP payment IDs earned by the given attendee.
+    pub fn get_attendee_poaps(env: Env, attendee: Address) -> Vec<String> {
+        get_poaps_by_attendee(&env, &attendee)
     }
     /// Returns the escrowed balance for an event.
     pub fn get_event_escrow_balance(env: Env, event_id: String) -> crate::types::EventBalance {
@@ -1274,6 +1816,9 @@ impl TicketPaymentContract {
         event_id: String,
         token_address: Address,
     ) -> Result<i128, TicketPaymentError> {
+        if crate::storage::get_event_dispute_override(&env, &event_id) {
+            return Err(TicketPaymentError::EventDisputed);
+        }
         let event_registry_addr = get_event_registry(&env);
         let registry_client = event_registry::Client::new(&env, &event_registry_addr);
         let event_info = registry_client
@@ -1285,10 +1830,26 @@ impl TicketPaymentContract {
 
         event_info.organizer_address.require_auth();
 
+        if event_info.end_time > 0 && env.ledger().timestamp() < event_info.end_time + ESCROW_DELAY
+        {
+            return Err(TicketPaymentError::EventNotCompleted);
+        }
+
         let balance = get_event_balance(&env, event_id.clone());
-        // Block all claim_revenue attempts for an event while a dispute is active.
-        if is_event_disputed(&env, event_id.clone()) {
-            return Err(TicketPaymentError::EventDisputed);
+
+        // Block if dispute is Open or Voting
+        let registry_client = event_registry::Client::new(&env, &event_registry_addr);
+        if let Some(dispute) = registry_client
+            .try_get_dispute(&event_id)
+            .ok()
+            .and_then(|r| r.ok())
+            .flatten()
+        {
+            if matches!(dispute.status, event_registry::DisputeStatus::Open)
+                || matches!(dispute.status, event_registry::DisputeStatus::Voting)
+            {
+                return Err(TicketPaymentError::EventDisputed);
+            }
         }
 
         // Block any further organizer payouts once an event is in the Cancelled state.
@@ -1468,10 +2029,23 @@ impl TicketPaymentContract {
         require_admin(&env)?;
 
         if amount < 0 {
-            return Err(TicketPaymentError::ArithmeticError);
+            return Err(TicketPaymentError::InvalidAmount);
         }
 
-        set_withdrawal_cap(&env, token, amount);
+        let old_cap = get_withdrawal_cap(&env, token.clone());
+        set_withdrawal_cap(&env, token.clone(), amount);
+
+        #[allow(deprecated)]
+        env.events().publish(
+            (AgoraEvent::WithdrawalCapUpdated,),
+            WithdrawalCapUpdatedEvent {
+                token,
+                old_cap,
+                new_cap: amount,
+                timestamp: env.ledger().timestamp(),
+            },
+        );
+
         Ok(())
     }
 
@@ -1483,6 +2057,9 @@ impl TicketPaymentContract {
     ) -> Result<i128, TicketPaymentError> {
         if is_paused(&env) {
             return Err(TicketPaymentError::ContractPaused);
+        }
+        if crate::storage::get_event_dispute_override(&env, &event_id) {
+            return Err(TicketPaymentError::EventDisputed);
         }
         let event_registry_addr = get_event_registry(&env);
         let registry_client = event_registry::Client::new(&env, &event_registry_addr);
@@ -1505,6 +2082,22 @@ impl TicketPaymentContract {
         // Check if goal was met if a target was set
         if event_info.min_sales_target > 0 && !event_info.goal_met {
             return Err(TicketPaymentError::GoalNotMet);
+        }
+
+        // Block all claim_revenue attempts for an event while a dispute is active.
+        let event_registry_addr = get_event_registry(&env);
+        let registry_client = event_registry::Client::new(&env, &event_registry_addr);
+        if let Some(dispute) = registry_client
+            .try_get_dispute(&event_id)
+            .ok()
+            .and_then(|r| r.ok())
+            .flatten()
+        {
+            if matches!(dispute.status, event_registry::DisputeStatus::Open)
+                || matches!(dispute.status, event_registry::DisputeStatus::Voting)
+            {
+                return Err(TicketPaymentError::EventDisputed);
+            }
         }
 
         let balance = get_event_balance(&env, event_id.clone());
@@ -1594,8 +2187,31 @@ impl TicketPaymentContract {
     }
 
     /// Returns all payments for a specific buyer.
+    ///
+    /// Kept for compatibility; reads every shard and can exceed per-invocation
+    /// limits for very active wallets. Prefer `get_buyer_payments_page`.
     pub fn get_buyer_payments(env: Env, buyer_address: Address) -> soroban_sdk::Vec<String> {
         crate::storage::get_buyer_payments(&env, buyer_address)
+    }
+
+    /// Returns a page of a buyer's payment ids: up to `limit` ids starting at
+    /// zero-based position `start`, in the same order as `get_buyer_payments`.
+    ///
+    /// `limit` is clamped to `MAX_BATCH_SIZE` (50). A `start` at or past the end
+    /// returns an empty vector. Use `get_buyer_payment_count` to know when to stop.
+    pub fn get_buyer_payments_page(
+        env: Env,
+        buyer_address: Address,
+        start: u32,
+        limit: u32,
+    ) -> soroban_sdk::Vec<String> {
+        let limit = core::cmp::min(limit, MAX_BATCH_SIZE);
+        crate::storage::get_buyer_payments_page(&env, buyer_address, start, limit)
+    }
+
+    /// Returns the number of payment ids indexed for `buyer_address`.
+    pub fn get_buyer_payment_count(env: Env, buyer_address: Address) -> u32 {
+        crate::storage::get_buyer_payment_count(&env, buyer_address)
     }
 
     /// Returns all payment IDs for an event with a specific status.
@@ -1622,7 +2238,7 @@ impl TicketPaymentContract {
         bps: u32, // Changed from i128 amount to u32 basis points
     ) -> Result<(), TicketPaymentError> {
         if !is_initialized(&env) {
-            panic!("Contract not initialized");
+            return Err(TicketPaymentError::NotInitialized);
         }
 
         let event_registry_addr = get_event_registry(&env);
@@ -1644,8 +2260,44 @@ impl TicketPaymentContract {
         Ok(())
     }
 
+    /// Sets a per-event affiliate commission rate in basis points.
+    /// Only the event organizer can call this.
+    /// `rate_bps` must be in [1, 10000]. Set to 0 to remove (revert to default).
+    pub fn set_affiliate_rate(
+        env: Env,
+        event_id: String,
+        affiliate: Address,
+        rate_bps: u32,
+    ) -> Result<(), TicketPaymentError> {
+        if !is_initialized(&env) {
+            return Err(TicketPaymentError::NotInitialized);
+        }
+
+        if rate_bps > MAX_BPS {
+            return Err(TicketPaymentError::InvalidFeePercent);
+        }
+
+        let event_registry_addr = get_event_registry(&env);
+        let registry_client = event_registry::Client::new(&env, &event_registry_addr);
+
+        let event_info = match registry_client.try_get_event(&event_id) {
+            Ok(Ok(Some(info))) => info,
+            _ => return Err(TicketPaymentError::EventNotFound),
+        };
+
+        event_info.organizer_address.require_auth();
+
+        crate::storage::set_affiliate_rate(&env, event_id, &affiliate, rate_bps);
+        Ok(())
+    }
+
     /// Transfers a ticket from the current holder to a new owner.
     /// If `sale_price` is provided, it is validated against the event's resale cap.
+    ///
+    /// A ticket with an `Active` resale listing cannot be transferred: the call
+    /// returns `TicketAlreadyListed` and the holder must cancel the listing with
+    /// `cancel_resale_listing` first (#1960). This keeps a listing from staying
+    /// active after its seller no longer owns the ticket.
     pub fn transfer_ticket(
         env: Env,
         payment_id: String,
@@ -1664,6 +2316,16 @@ impl TicketPaymentContract {
 
         if payment.status != PaymentStatus::Confirmed {
             return Err(TicketPaymentError::InvalidPaymentStatus);
+        }
+
+        if payment.is_soulbound {
+            return Err(TicketPaymentError::NonTransferable);
+        }
+
+        if let Some(listing) = crate::resale::get_resale_listing(&env, payment_id.clone()) {
+            if listing.status == crate::resale::ResaleStatus::Active {
+                return Err(TicketPaymentError::TicketAlreadyListed);
+            }
         }
 
         let from = payment.buyer_address.clone();
@@ -1730,8 +2392,7 @@ impl TicketPaymentContract {
                 .ok_or(TicketPaymentError::ArithmeticError)?;
 
             if actual_transfer_fee > 0 {
-                let token_address = crate::storage::get_usdc_token(&env);
-                let token_client = token::Client::new(&env, &token_address);
+                let token_client = token::Client::new(&env, &payment.token_address);
                 let contract_address = env.current_contract_address();
 
                 // Transfer fee from old owner to contract
@@ -1769,6 +2430,305 @@ impl TicketPaymentContract {
         );
 
         Ok(())
+    }
+
+    /// Lists a confirmed ticket for resale at `ask_price` USDC stroops.
+    /// Only the current ticket holder may call this. The listing is checked
+    /// against any resale price cap set by the event organizer.
+    pub fn list_for_resale(
+        env: Env,
+        payment_id: String,
+        ask_price: i128,
+    ) -> Result<(), TicketPaymentError> {
+        if !is_initialized(&env) {
+            panic!("Contract not initialized");
+        }
+        if is_paused(&env) {
+            return Err(TicketPaymentError::ContractPaused);
+        }
+        if ask_price <= 0 {
+            return Err(TicketPaymentError::InvalidPrice);
+        }
+
+        let payment =
+            get_payment(&env, payment_id.clone()).ok_or(TicketPaymentError::PaymentNotFound)?;
+
+        if payment.status != PaymentStatus::Confirmed {
+            return Err(TicketPaymentError::InvalidPaymentStatus);
+        }
+
+        payment.buyer_address.require_auth();
+
+        // Reject if an active listing already exists for this ticket
+        if let Some(existing) = crate::resale::get_resale_listing(&env, payment_id.clone()) {
+            if existing.status == crate::resale::ResaleStatus::Active {
+                return Err(TicketPaymentError::TicketAlreadyListed);
+            }
+        }
+
+        // Enforce the organizer's resale price cap if one is set
+        let event_registry_addr = get_event_registry(&env);
+        let registry_client = event_registry::Client::new(&env, &event_registry_addr);
+        if let Ok(Ok(Some(event_info))) = registry_client.try_get_event(&payment.event_id) {
+            if let Some(cap_bps) = event_info.resale_cap_bps {
+                let tier = event_info
+                    .tiers
+                    .get(payment.ticket_tier_id.clone())
+                    .ok_or(TicketPaymentError::TierNotFound)?;
+                let max_price = tier
+                    .price
+                    .checked_mul(
+                        (MAX_BPS as i128)
+                            .checked_add(cap_bps as i128)
+                            .unwrap_or(i128::MAX),
+                    )
+                    .ok_or(TicketPaymentError::ArithmeticError)?
+                    / MAX_BPS as i128;
+                if ask_price > max_price {
+                    return Err(TicketPaymentError::ResalePriceExceedsCap);
+                }
+            }
+        }
+
+        let royalty_bps = crate::resale::get_resale_royalty_bps(&env, payment.event_id.clone());
+        let listing = crate::resale::ResaleListing {
+            payment_id: payment_id.clone(),
+            event_id: payment.event_id.clone(),
+            seller: payment.buyer_address.clone(),
+            ask_price,
+            price: ask_price,
+            max_price: ask_price,
+            royalty_bps,
+            status: crate::resale::ResaleStatus::Active,
+            listed_at: env.ledger().timestamp(),
+        };
+        crate::resale::store_resale_listing(&env, &listing);
+
+        #[allow(deprecated)]
+        env.events().publish(
+            (AgoraEvent::ResaleListed,),
+            crate::events::ResaleListedEvent {
+                payment_id,
+                seller: payment.buyer_address,
+                ask_price,
+                timestamp: env.ledger().timestamp(),
+            },
+        );
+
+        Ok(())
+    }
+
+    /// Cancels an active resale listing. Only the original seller may call this.
+    pub fn cancel_resale_listing(env: Env, payment_id: String) -> Result<(), TicketPaymentError> {
+        if !is_initialized(&env) {
+            panic!("Contract not initialized");
+        }
+        if is_paused(&env) {
+            return Err(TicketPaymentError::ContractPaused);
+        }
+
+        let mut listing = crate::resale::get_resale_listing(&env, payment_id.clone())
+            .ok_or(TicketPaymentError::ResaleListingNotFound)?;
+
+        if listing.status != crate::resale::ResaleStatus::Active {
+            return Err(TicketPaymentError::ResaleListingNotActive);
+        }
+
+        listing.seller.require_auth();
+        listing.status = crate::resale::ResaleStatus::Cancelled;
+        crate::resale::store_resale_listing(&env, &listing);
+
+        #[allow(deprecated)]
+        env.events().publish(
+            (AgoraEvent::ResaleCancelled,),
+            crate::events::ResaleCancelledEvent {
+                payment_id,
+                seller: listing.seller,
+                timestamp: env.ledger().timestamp(),
+            },
+        );
+
+        Ok(())
+    }
+
+    /// Atomically purchases a resale ticket: USDC moves from buyer to seller
+    /// (minus organizer royalty), and ticket ownership transfers to the buyer.
+    /// `max_price` guards against price changes between signing and execution.
+    pub fn purchase_resale_ticket(
+        env: Env,
+        payment_id: String,
+        buyer: Address,
+        max_price: i128,
+    ) -> Result<(), TicketPaymentError> {
+        if !is_initialized(&env) {
+            panic!("Contract not initialized");
+        }
+        if is_paused(&env) {
+            return Err(TicketPaymentError::ContractPaused);
+        }
+
+        buyer.require_auth();
+
+        let mut listing = crate::resale::get_resale_listing(&env, payment_id.clone())
+            .ok_or(TicketPaymentError::ResaleListingNotFound)?;
+
+        if listing.status != crate::resale::ResaleStatus::Active {
+            return Err(TicketPaymentError::ResaleListingNotActive);
+        }
+
+        if buyer == listing.seller {
+            return Err(TicketPaymentError::InvalidAddress);
+        }
+
+        // The seller must still hold a confirmed ticket (#1959): a refunded or
+        // transferred ticket leaves a stale listing behind. Cancel it and stop
+        // before any tokens move.
+        let ticket = get_payment(&env, payment_id.clone()).ok_or(TicketPaymentError::PaymentNotFound)?;
+        if ticket.status != PaymentStatus::Confirmed || ticket.buyer_address != listing.seller {
+            crate::resale::cancel_active_listing(&env, payment_id.clone());
+            return Err(TicketPaymentError::ResaleListingNotActive);
+        }
+
+        let ask_price = listing.ask_price;
+        if ask_price > max_price {
+            return Err(TicketPaymentError::PriceMismatch);
+        }
+
+        // Compute organizer royalty
+        let royalty_bps = crate::resale::get_resale_royalty_bps(&env, listing.event_id.clone());
+        let royalty = if royalty_bps > 0 {
+            ask_price
+                .checked_mul(royalty_bps as i128)
+                .and_then(|v| v.checked_div(MAX_BPS as i128))
+                .ok_or(TicketPaymentError::ArithmeticError)?
+        } else {
+            0
+        };
+        let seller_proceeds = ask_price
+            .checked_sub(royalty)
+            .ok_or(TicketPaymentError::ArithmeticError)?;
+
+        // Pull full ask_price from buyer into contract
+        let token_address = get_usdc_token(&env);
+        let token_client = token::Client::new(&env, &token_address);
+        let contract_address = env.current_contract_address();
+
+        let allowance = token_client.allowance(&buyer, &contract_address);
+        if allowance < ask_price {
+            return Err(TicketPaymentError::InsufficientAllowance);
+        }
+
+        token_client.transfer_from(&contract_address, &buyer, &contract_address, &ask_price);
+
+        // Pay seller their proceeds
+        if seller_proceeds > 0 {
+            token_client.transfer(&contract_address, &listing.seller, &seller_proceeds);
+        }
+
+        // Pay royalty to organizer (best-effort via event_registry lookup)
+        if royalty > 0 {
+            let event_registry_addr = get_event_registry(&env);
+            let registry_client = event_registry::Client::new(&env, &event_registry_addr);
+            if let Ok(Ok(Some(event_info))) = registry_client.try_get_event(&listing.event_id) {
+                token_client.transfer(&contract_address, &event_info.organizer_address, &royalty);
+            } else {
+                // Royalty falls back to seller if organizer is not resolvable
+                token_client.transfer(&contract_address, &listing.seller, &royalty);
+            }
+        }
+
+        // Transfer ticket ownership
+        let mut payment =
+            get_payment(&env, payment_id.clone()).ok_or(TicketPaymentError::PaymentNotFound)?;
+        let seller = listing.seller.clone();
+        remove_payment_from_buyer_index(&env, seller.clone(), payment_id.clone());
+        payment.buyer_address = buyer.clone();
+        let key = DataKey::Payment(payment_id.clone());
+        env.storage().persistent().set(&key, &payment);
+        add_payment_to_buyer_index(&env, buyer.clone(), payment_id.clone());
+
+        // Mark listing complete
+        listing.status = crate::resale::ResaleStatus::Completed;
+        crate::resale::store_resale_listing(&env, &listing);
+
+        #[allow(deprecated)]
+        env.events().publish(
+            (AgoraEvent::ResalePurchased,),
+            crate::events::ResalePurchasedEvent {
+                payment_id,
+                seller,
+                buyer,
+                price: ask_price,
+                royalty,
+                timestamp: env.ledger().timestamp(),
+            },
+        );
+
+        Ok(())
+    }
+
+    /// Sets the resale royalty percentage (in basis points) for an event.
+    ///
+    /// Callable by the event's organizer (looked up through the event
+    /// registry, same as `set_transfer_fee`) or by the contract admin.
+    /// `caller` must authorize the call. Values above
+    /// `MAX_RESALE_ROYALTY_BPS` are rejected. Emits `ResaleRoyaltyUpdated`
+    /// with the old and new value.
+    pub fn set_resale_royalty_bps(
+        env: Env,
+        caller: Address,
+        event_id: String,
+        bps: u32,
+    ) -> Result<(), TicketPaymentError> {
+        if !is_initialized(&env) {
+            return Err(TicketPaymentError::NotInitialized);
+        }
+
+        let event_registry_addr = get_event_registry(&env);
+        let registry_client = event_registry::Client::new(&env, &event_registry_addr);
+        let event_info = match registry_client.try_get_event(&event_id) {
+            Ok(Ok(Some(info))) => info,
+            _ => return Err(TicketPaymentError::EventNotFound),
+        };
+
+        let admin = get_admin(&env).ok_or(TicketPaymentError::NotInitialized)?;
+        if caller == admin {
+            admin.require_auth();
+        } else {
+            // Any non-admin caller must be this event's organizer: requiring
+            // the organizer's auth rejects other organizers and strangers.
+            event_info.organizer_address.require_auth();
+        }
+
+        let old_bps = crate::resale::get_resale_royalty_bps(&env, event_id.clone());
+        crate::resale::set_resale_royalty_bps(&env, event_id.clone(), bps)?;
+
+        #[allow(deprecated)]
+        env.events().publish(
+            (AgoraEvent::ResaleRoyaltyUpdated,),
+            crate::events::ResaleRoyaltyUpdatedEvent {
+                event_id,
+                old_bps,
+                new_bps: bps,
+                updated_by: caller,
+                timestamp: env.ledger().timestamp(),
+            },
+        );
+
+        Ok(())
+    }
+
+    /// Returns the resale royalty percentage (in basis points) for an event.
+    pub fn get_resale_royalty_bps(env: Env, event_id: String) -> u32 {
+        crate::resale::get_resale_royalty_bps(&env, event_id)
+    }
+
+    /// Returns the resale listing for a given payment ID, if any.
+    pub fn get_resale_listing(
+        env: Env,
+        payment_id: String,
+    ) -> Option<crate::resale::ResaleListing> {
+        crate::resale::get_resale_listing(&env, payment_id)
     }
 
     /// Triggers a bulk refund for a cancelled event. Processes in batches.
@@ -1813,14 +2773,13 @@ impl TicketPaymentContract {
         let mut total_refunded = 0;
         let mut balance = get_event_balance(&env, event_id.clone());
 
-        let token_address = crate::storage::get_usdc_token(&env);
-        let token_client = token::Client::new(&env, &token_address);
         let contract_address = env.current_contract_address();
 
         for i in start_index..end_index {
             let payment_id = payment_ids.get(i).unwrap();
             if let Some(mut payment) = get_payment(&env, payment_id.clone()) {
                 if payment.status == PaymentStatus::Confirmed {
+                    let token_client = token::Client::new(&env, &payment.token_address);
                     // Refund full amount to buyer
                     token_client.transfer(
                         &contract_address,
@@ -1839,6 +2798,11 @@ impl TicketPaymentContract {
 
                     total_refunded += payment.amount;
                     processed_count += 1;
+                    subtract_from_active_escrow_by_token(
+                        &env,
+                        payment.token_address.clone(),
+                        payment.amount,
+                    );
                 }
             }
         }
@@ -1846,7 +2810,6 @@ impl TicketPaymentContract {
         if processed_count > 0 {
             crate::storage::set_event_balance(&env, event_id.clone(), balance);
             subtract_from_active_escrow_total(&env, total_refunded);
-            subtract_from_active_escrow_by_token(&env, token_address, total_refunded);
         }
 
         set_bulk_refund_index(&env, event_id.clone(), end_index);
@@ -1919,14 +2882,13 @@ impl TicketPaymentContract {
         let mut total_refunded = 0;
         let mut balance = get_event_balance(&env, event_id.clone());
 
-        let token_address = crate::storage::get_usdc_token(&env);
-        let token_client = token::Client::new(&env, &token_address);
         let contract_address = env.current_contract_address();
 
         for i in start_index..end_index {
             let payment_id = payment_ids.get(i).unwrap();
             if let Some(mut payment) = get_payment(&env, payment_id.clone()) {
                 if payment.status == PaymentStatus::Confirmed {
+                    let token_client = token::Client::new(&env, &payment.token_address);
                     let refund_amount = (payment
                         .amount
                         .checked_mul(active_pct as i128)
@@ -1947,6 +2909,11 @@ impl TicketPaymentContract {
                         balance.organizer_amount -= refund_amount;
                         total_refunded += refund_amount;
                         processed_count += 1;
+                        subtract_from_active_escrow_by_token(
+                            &env,
+                            payment.token_address.clone(),
+                            refund_amount,
+                        );
                     }
                 }
             }
@@ -1955,7 +2922,6 @@ impl TicketPaymentContract {
         if processed_count > 0 {
             crate::storage::set_event_balance(&env, event_id.clone(), balance);
             subtract_from_active_escrow_total(&env, total_refunded);
-            subtract_from_active_escrow_by_token(&env, token_address, total_refunded);
         }
 
         set_partial_refund_index(&env, event_id.clone(), end_index);
@@ -2002,10 +2968,18 @@ impl TicketPaymentContract {
         crate::storage::get_active_escrow_by_token(&env, token_address)
     }
 
+    /// Returns the configured daily withdrawal cap for the given token, or 0 if uncapped.
+    ///
+    /// # Arguments
+    /// * `token` - The token contract address.
     pub fn get_withdrawal_cap(env: Env, token: Address) -> i128 {
         crate::storage::get_withdrawal_cap(&env, token)
     }
 
+    /// Returns the cumulative amount of the given token withdrawn today.
+    ///
+    /// # Arguments
+    /// * `token` - The token contract address.
     pub fn get_daily_withdrawn_amount(env: Env, token: Address) -> i128 {
         let current_day = env.ledger().timestamp() / 86400;
         crate::storage::get_daily_withdrawn_amount(&env, token, current_day)
@@ -2044,6 +3018,10 @@ impl TicketPaymentContract {
             || matches!(event_info.status, event_registry::EventStatus::Cancelled)
         {
             return Err(TicketPaymentError::EventInactive);
+        }
+
+        if !event_accepts_token(&env, &event_info, &token_address) {
+            return Err(TicketPaymentError::TokenNotWhitelisted);
         }
 
         let tier = event_info
@@ -2099,14 +3077,19 @@ impl TicketPaymentContract {
 
         // Refund previous bidder if exists
         if let Some(prev) = previous_bidder {
-            token_client.transfer(&contract_address, &prev.bidder, &prev.amount);
+            token::Client::new(&env, &prev.token_address).transfer(
+                &contract_address,
+                &prev.bidder,
+                &prev.amount,
+            );
             subtract_from_active_escrow_total(&env, prev.amount);
-            subtract_from_active_escrow_by_token(&env, token_address.clone(), prev.amount);
+            subtract_from_active_escrow_by_token(&env, prev.token_address, prev.amount);
         }
 
         // Save new highest bid
         let new_bid = HighestBid {
             bidder: bidder_address.clone(),
+            token_address: token_address.clone(),
             amount,
         };
         set_highest_bid(&env, event_id.clone(), ticket_tier_id.clone(), new_bid);
@@ -2197,8 +3180,6 @@ impl TicketPaymentContract {
             .ok_or(TicketPaymentError::ArithmeticError)?;
 
         // Update protocol fees and event balances
-        let token_address = get_usdc_token(&env);
-
         update_event_balance(
             &env,
             event_id.clone(),
@@ -2206,10 +3187,20 @@ impl TicketPaymentContract {
             total_platform_fee,
         );
         add_to_total_volume_processed(&env, amount);
-        add_to_total_fees_collected_by_token(&env, token_address.clone(), total_platform_fee);
+        add_to_total_fees_collected_by_token(
+            &env,
+            winning_bid.token_address.clone(),
+            total_platform_fee,
+        );
 
         // Increment inventory
-        registry_client.increment_inventory(&event_id, &ticket_tier_id, &1);
+        registry_client.increment_inventory(
+            &event_id,
+            &ticket_tier_id,
+            &bidder_address,
+            &1,
+            &winning_bid.token_address,
+        );
 
         // Record the payment
         let empty_tx_hash = String::from_str(&env, "");
@@ -2217,7 +3208,9 @@ impl TicketPaymentContract {
             payment_id: payment_id.clone(),
             event_id: event_id.clone(),
             buyer_address: bidder_address.clone(),
+            owner_address: bidder_address.clone(),
             ticket_tier_id: ticket_tier_id.clone(),
+            token_address: winning_bid.token_address,
             amount,
             platform_fee: total_platform_fee,
             organizer_amount: total_organizer_amount,
@@ -2226,6 +3219,10 @@ impl TicketPaymentContract {
             created_at: env.ledger().timestamp(),
             confirmed_at: Some(env.ledger().timestamp()),
             refunded_amount: 0,
+            is_soulbound: false,
+            last_checked_in_at: 0,
+            referral_amount: 0,
+            referrer: None,
         };
         store_payment(&env, payment);
 
@@ -2269,6 +3266,14 @@ impl TicketPaymentContract {
             panic!("Contract not initialized");
         }
 
+        // ── Batch-size guards (Issue #1274) ───────────────────────────────
+        if hashes.is_empty() {
+            return Err(TicketPaymentError::EmptyBatch);
+        }
+        if hashes.len() > MAX_BATCH_SIZE {
+            return Err(TicketPaymentError::BatchTooLarge);
+        }
+
         let event_registry_addr = get_event_registry(&env);
         let registry_client = event_registry::Client::new(&env, &event_registry_addr);
 
@@ -2286,6 +3291,399 @@ impl TicketPaymentContract {
 
         Ok(())
     }
+
+    /// Cancels an event, locking its escrow balance for refunds only.
+    /// Only the event organizer can call this. Once cancelled, no new tickets can be sold.
+    pub fn cancel_event(env: Env, event_id: String) -> Result<(), TicketPaymentError> {
+        if !is_initialized(&env) {
+            panic!("Contract not initialized");
+        }
+
+        let event_registry_addr = get_event_registry(&env);
+        let registry_client = event_registry::Client::new(&env, &event_registry_addr);
+
+        let event_info = match registry_client.try_get_event(&event_id) {
+            Ok(Ok(Some(info))) => info,
+            _ => return Err(TicketPaymentError::EventNotFound),
+        };
+
+        event_info.organizer_address.require_auth();
+
+        crate::storage::set_event_cancelled_for_refund(&env, &event_id);
+
+        env.events().publish(
+            (AgoraEvent::EventCancelled,),
+            crate::events::EventCancelledEvent {
+                event_id,
+                organizer: event_info.organizer_address,
+                timestamp: env.ledger().timestamp(),
+            },
+        );
+
+        Ok(())
+    }
+
+    /// Returns whether an event has been locally cancelled for refunds.
+    pub fn is_event_cancelled(env: Env, event_id: String) -> bool {
+        crate::storage::is_event_cancelled_for_refund(&env, &event_id)
+    }
+
+    /// Returns true if the given address holds at least one confirmed ticket for the event.
+    pub fn has_confirmed_ticket(env: Env, event_id: String, address: Address) -> bool {
+        let payments = crate::storage::get_event_payments(&env, event_id);
+        for payment_id in payments.iter() {
+            if let Some(payment) = crate::storage::get_payment(&env, payment_id) {
+                if payment.buyer_address == address && payment.status == PaymentStatus::Confirmed {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Allows any valid ticket holder to claim a 100% refund for a cancelled event.
+    /// Skips the normal refund deadline check.
+    pub fn claim_cancellation_refund(
+        env: Env,
+        payment_id: String,
+    ) -> Result<(), TicketPaymentError> {
+        if !is_initialized(&env) {
+            panic!("Contract not initialized");
+        }
+        if is_paused(&env) {
+            return Err(TicketPaymentError::ContractPaused);
+        }
+
+        let mut payment =
+            get_payment(&env, payment_id.clone()).ok_or(TicketPaymentError::PaymentNotFound)?;
+
+        payment.buyer_address.require_auth();
+
+        // Must be cancelled locally OR via the registry
+        let is_locally_cancelled =
+            crate::storage::is_event_cancelled_for_refund(&env, &payment.event_id);
+
+        if !is_locally_cancelled {
+            // Fall back to checking the registry
+            let event_registry_addr = get_event_registry(&env);
+            let registry_client = event_registry::Client::new(&env, &event_registry_addr);
+            let event_info = match registry_client.try_get_event(&payment.event_id) {
+                Ok(Ok(Some(info))) => info,
+                _ => return Err(TicketPaymentError::EventNotFound),
+            };
+            if !matches!(event_info.status, event_registry::EventStatus::Cancelled) {
+                return Err(TicketPaymentError::EventNotCompleted); // event is not cancelled
+            }
+        }
+
+        if payment.status == PaymentStatus::Refunded || payment.status == PaymentStatus::Failed {
+            return Err(TicketPaymentError::InvalidPaymentStatus);
+        }
+
+        let refund_amount = payment.amount;
+
+        let old_status = payment.status.clone();
+        payment.status = PaymentStatus::Refunded;
+        payment.confirmed_at = Some(env.ledger().timestamp());
+        payment.refunded_amount = refund_amount;
+
+        let key = DataKey::Payment(payment_id.clone());
+        env.storage().persistent().set(&key, &payment);
+
+        if old_status != PaymentStatus::Refunded {
+            crate::storage::update_payment_status_index(
+                &env,
+                payment.event_id.clone(),
+                old_status,
+                PaymentStatus::Refunded,
+                payment_id.clone(),
+            );
+        }
+
+        // Return ticket to inventory
+        let event_registry_addr = get_event_registry(&env);
+        let registry_client = event_registry::Client::new(&env, &event_registry_addr);
+        registry_client.decrement_inventory(
+            &payment.event_id,
+            &payment.ticket_tier_id,
+            &payment.buyer_address,
+        );
+
+        // Transfer full amount back to buyer
+        token::Client::new(&env, &payment.token_address).transfer(
+            &env.current_contract_address(),
+            &payment.buyer_address,
+            &refund_amount,
+        );
+
+        // Adjust escrow accounting
+        crate::storage::update_event_balance(
+            &env,
+            payment.event_id.clone(),
+            -payment.organizer_amount,
+            -payment.platform_fee,
+        );
+        subtract_from_active_escrow_total(&env, refund_amount);
+        subtract_from_active_escrow_by_token(&env, payment.token_address.clone(), refund_amount);
+
+        env.events().publish(
+            (AgoraEvent::CancellationRefundClaimed,),
+            crate::events::CancellationRefundClaimedEvent {
+                payment_id,
+                event_id: payment.event_id,
+                buyer: payment.buyer_address,
+                amount: refund_amount,
+                timestamp: env.ledger().timestamp(),
+            },
+        );
+
+        Ok(())
+    }
+
+    // ── Escrow Release ───────────────────────────────────────────────────
+
+    /// Releases milestone escrow funds for an event based on sales thresholds.
+    /// Requires organizer auth.
+    pub fn release_milestone_escrow(
+        env: Env,
+        event_id: String,
+        token_address: Address,
+    ) -> Result<i128, TicketPaymentError> {
+        crate::escrow::release_escrow_milestone(&env, event_id, token_address)
+    }
+
+    /// Queries the escrow state for an event.
+    pub fn get_event_escrow_state(env: Env, event_id: String) -> Option<crate::types::EscrowState> {
+        crate::escrow::get_escrow_state(&env, event_id)
+    }
+
+    // ── Multi-Sig Escrow Withdrawal ──────────────────────────────────────
+
+    /// Proposes a multi-sig escrow withdrawal.
+    pub fn propose_escrow_withdrawal(
+        env: Env,
+        event_id: String,
+        amount: i128,
+        _token_address: Address,
+    ) -> Result<u64, TicketPaymentError> {
+        if !is_initialized(&env) {
+            panic!("Contract not initialized");
+        }
+
+        let event_registry_addr = get_event_registry(&env);
+        let registry_client = event_registry::Client::new(&env, &event_registry_addr);
+        let event_info = registry_client
+            .try_get_event(&event_id)
+            .ok()
+            .and_then(|r| r.ok())
+            .flatten()
+            .ok_or(TicketPaymentError::EventNotFound)?;
+
+        event_info.organizer_address.require_auth();
+
+        if amount <= 0 {
+            return Err(TicketPaymentError::ArithmeticError);
+        }
+
+        let proposal_id = increment_proposal_count(&env);
+
+        let proposal = crate::types::ParameterProposal {
+            id: proposal_id,
+            proposer: event_info.organizer_address.clone(),
+            change: crate::types::ParameterChange::EscrowWithdrawal(event_id.clone(), amount),
+            status: crate::types::ProposalStatus::Pending,
+            created_at: env.ledger().timestamp(),
+            expires_at: env.ledger().timestamp() + 604800,
+            vote_count: 1,
+            voters: soroban_sdk::vec![&env, event_info.organizer_address.clone()],
+        };
+
+        set_proposal(&env, &proposal);
+
+        #[allow(deprecated)]
+        env.events().publish(
+            (AgoraEvent::EscrowWithdrawalProposed,),
+            EscrowWithdrawalProposedEvent {
+                proposal_id,
+                event_id,
+                amount,
+                proposer: event_info.organizer_address,
+                timestamp: env.ledger().timestamp(),
+            },
+        );
+
+        Ok(proposal_id)
+    }
+
+    /// Approves a multi-sig escrow withdrawal proposal.
+    pub fn approve_escrow_withdrawal(env: Env, proposal_id: u64) -> Result<(), TicketPaymentError> {
+        let admin = require_admin(&env)?;
+
+        let mut proposal =
+            get_proposal(&env, proposal_id).ok_or(TicketPaymentError::InvalidProposal)?;
+
+        if proposal.status != crate::types::ProposalStatus::Pending {
+            return Err(TicketPaymentError::ProposalNotActive);
+        }
+
+        if env.ledger().timestamp() > proposal.expires_at {
+            return Err(TicketPaymentError::ProposalExpired);
+        }
+
+        if proposal.voters.contains(&admin) {
+            return Ok(());
+        }
+
+        proposal.voters.push_back(admin.clone());
+        proposal.vote_count += 1;
+        set_proposal(&env, &proposal);
+
+        #[allow(deprecated)]
+        env.events().publish(
+            (AgoraEvent::EscrowWithdrawalApproved,),
+            EscrowWithdrawalApprovedEvent {
+                proposal_id,
+                approver: admin,
+                timestamp: env.ledger().timestamp(),
+            },
+        );
+
+        Ok(())
+    }
+
+    /// Executes a multi-sig escrow withdrawal if threshold is met.
+    pub fn execute_escrow_withdrawal(env: Env, proposal_id: u64) -> Result<(), TicketPaymentError> {
+        let executor = require_admin(&env)?;
+
+        let mut proposal =
+            get_proposal(&env, proposal_id).ok_or(TicketPaymentError::InvalidProposal)?;
+
+        if proposal.status != crate::types::ProposalStatus::Pending {
+            return Err(TicketPaymentError::ProposalNotActive);
+        }
+
+        if env.ledger().timestamp() > proposal.expires_at {
+            return Err(TicketPaymentError::ProposalExpired);
+        }
+
+        let threshold = 2;
+        if proposal.vote_count < threshold {
+            return Err(TicketPaymentError::InsufficientVotes);
+        }
+
+        proposal.status = crate::types::ProposalStatus::Executed;
+        set_proposal(&env, &proposal);
+
+        #[allow(deprecated)]
+        env.events().publish(
+            (AgoraEvent::EscrowWithdrawalExecuted,),
+            EscrowWithdrawalExecutedEvent {
+                proposal_id,
+                event_id: String::from_str(&env, ""),
+                amount: 0,
+                executor,
+                timestamp: env.ledger().timestamp(),
+            },
+        );
+
+        Ok(())
+    }
+
+    // ── Dispute Refund Cascade ───────────────────────────────────────────
+
+    /// Triggers a refund cascade for all confirmed tickets on a disputed event
+    /// if the dispute was resolved in buyer favor.
+    pub fn trigger_dispute_refund_cascade(
+        env: Env,
+        event_id: String,
+    ) -> Result<u32, TicketPaymentError> {
+        if !is_initialized(&env) {
+            panic!("Contract not initialized");
+        }
+        if is_paused(&env) {
+            return Err(TicketPaymentError::ContractPaused);
+        }
+
+        let event_registry_addr = get_event_registry(&env);
+        let registry_client = event_registry::Client::new(&env, &event_registry_addr);
+
+        let dispute = registry_client
+            .try_get_dispute(&event_id)
+            .ok()
+            .and_then(|r| r.ok())
+            .flatten()
+            .ok_or(TicketPaymentError::EventNotFound)?;
+
+        if !matches!(dispute.status, event_registry::DisputeStatus::ResolvedBuyer) {
+            return Err(TicketPaymentError::DisputeNotResolved);
+        }
+
+        let payment_ids = get_event_payments(&env, event_id.clone());
+        let mut refunded = 0;
+
+        let contract_address = env.current_contract_address();
+
+        for payment_id in payment_ids.iter() {
+            if let Some(payment) = get_payment(&env, payment_id.clone()) {
+                if payment.status == crate::types::PaymentStatus::Confirmed {
+                    let token_client = token::Client::new(&env, &payment.token_address);
+                    token_client.transfer(
+                        &contract_address,
+                        &payment.buyer_address,
+                        &payment.amount,
+                    );
+
+                    let mut updated = payment;
+                    updated.status = crate::types::PaymentStatus::Refunded;
+                    updated.confirmed_at = Some(env.ledger().timestamp());
+                    store_payment(&env, updated.clone());
+
+                    crate::storage::update_event_balance(
+                        &env,
+                        event_id.clone(),
+                        -updated.organizer_amount,
+                        -updated.platform_fee,
+                    );
+
+                    subtract_from_active_escrow_total(&env, updated.amount);
+                    subtract_from_active_escrow_by_token(
+                        &env,
+                        updated.token_address.clone(),
+                        updated.amount,
+                    );
+
+                    refunded += 1;
+                }
+            }
+        }
+
+        #[allow(deprecated)]
+        env.events().publish(
+            (AgoraEvent::BulkRefundProcessed,),
+            BulkRefundProcessedEvent {
+                event_id,
+                refund_count: refunded,
+                total_refunded: 0,
+                timestamp: env.ledger().timestamp(),
+            },
+        );
+
+        Ok(refunded)
+    }
+}
+
+/// Publishes [`AgoraEvent::SlippageUpdated`]. Shared by the admin setter and
+/// governance execution so every slippage change is observable.
+fn emit_slippage_updated(env: &Env, old_bps: u32, new_bps: u32) {
+    #[allow(deprecated)]
+    env.events().publish(
+        (AgoraEvent::SlippageUpdated,),
+        SlippageUpdatedEvent {
+            old_bps,
+            new_bps,
+            timestamp: env.ledger().timestamp(),
+        },
+    );
 }
 
 fn validate_address(env: &Env, address: &Address) -> Result<(), TicketPaymentError> {
@@ -2296,7 +3694,7 @@ fn validate_address(env: &Env, address: &Address) -> Result<(), TicketPaymentErr
 }
 
 /// Validates that a transfer recipient is neither the zero address nor the contract itself.
-fn validate_recipient(env: &Env, address: &Address) -> Result<(), TicketPaymentError> {
+pub(crate) fn validate_recipient(env: &Env, address: &Address) -> Result<(), TicketPaymentError> {
     if address == &env.current_contract_address() || is_zero_address(env, address) {
         return Err(TicketPaymentError::InvalidAddress);
     }

@@ -1,16 +1,123 @@
+// Internal storage accessors – not part of the public documentation surface.
+#![allow(missing_docs)]
 use crate::{
     error::TicketPaymentError,
-    types::{DataKey, EventBalance, HighestBid, ParameterProposal, Payment, PaymentStatus},
+    types::{
+        DataKey, DiscountData, EscrowMilestone, EscrowState, EventBalance, HighestBid,
+        ParameterProposal, Payment, PaymentStatus,
+    },
 };
-use soroban_sdk::{vec, Address, Env, String, Vec};
+use crate::keys::{DisputeKey, TicketKey, WalletLimitKey};
+use soroban_sdk::{vec, Address, Bytes, BytesN, Env, String, Vec};
 
 const SHARD_SIZE: u32 = 100;
 
+// ── Configuration TTL policy ─────────────────────────────────────────────────
+//
+// Core configuration (admin, USDC token, platform wallet, event registry,
+// oracle, slippage) lives in persistent storage, so it archives when its TTL
+// runs out. Archived config makes `require_admin` and `get_event_registry`
+// fail for nearly every entry point. To prevent that:
+//   * `initialize` bumps every config key (see `bump_config`);
+//   * each config setter bumps the key it writes;
+//   * each config getter bumps the key it reads, if the key exists.
+// All of these use the persistent thresholds above (≈ 7 days remaining
+// triggers an extension to ≈ 30 days), so the cost of a call is only a ledger
+// write when the entry is close to expiring.
+
+// ── TTL / Ledger-Lifetime Constants ──────────────────────────────────────────
+//
+// Stellar produces roughly one ledger every 5 seconds.
+//   1 day  ≈ 17_280 ledgers
+//   1 week ≈ 120_960 ledgers
+//   30 days ≈ 518_400 ledgers
+//
+// Soroban persistent-storage entries expire after their TTL lapses. We keep
+// all persistent keys alive for ≈ 30 days and extend them whenever they drop
+// below the 7-day threshold.  Instance storage (contract state / config) gets
+// a longer lifetime of ≈ 90 days / 30-day threshold.
+
+/// Number of ledgers in approximately 30 days (persistent bump target).
+/// 30 × 24 × 3600 / 5 = 518_400 ledgers.
+pub const PERSISTENT_BUMP_AMOUNT: u32 = 518_400;
+
+/// Minimum remaining TTL (≈ 7 days) before a persistent entry is re-extended.
+/// 7 × 24 × 3600 / 5 = 120_960 ledgers.
+pub const PERSISTENT_LIFETIME_THRESHOLD: u32 = 120_960;
+
+/// Number of ledgers in approximately 90 days (instance bump target).
+/// 90 × 24 × 3600 / 5 = 1_555_200 ledgers.
+pub const INSTANCE_BUMP_AMOUNT: u32 = 1_555_200;
+
+/// Minimum remaining TTL (≈ 30 days) before instance storage is re-extended.
+/// 30 × 24 × 3600 / 5 = 518_400 ledgers.
+pub const INSTANCE_LIFETIME_THRESHOLD: u32 = 518_400;
+
+/// Extend the TTL of a specific persistent-storage key so it lives for at least
+/// another [`PERSISTENT_BUMP_AMOUNT`] ledgers (≈ 30 days).
+///
+/// The call is a no-op if the current TTL already exceeds
+/// [`PERSISTENT_LIFETIME_THRESHOLD`] (≈ 7 days), preventing unnecessary
+/// ledger writes.
+pub fn bump_persistent(env: &Env, key: &DataKey) {
+    env.storage().persistent().extend_ttl(
+        key,
+        PERSISTENT_LIFETIME_THRESHOLD,
+        PERSISTENT_BUMP_AMOUNT,
+    );
+}
+
+/// Like [`bump_persistent`], but a no-op when the entry does not exist.
+///
+/// Extending the TTL of a missing key is an error, and several configuration
+/// keys stay unset until an admin sets them.
+pub fn bump_persistent_if_present(env: &Env, key: &DataKey) {
+    if env.storage().persistent().has(key) {
+        bump_persistent(env, key);
+    }
+}
+
+/// The persistent configuration keys that every entry point depends on.
+fn config_keys() -> [DataKey; 6] {
+    [
+        DataKey::Admin,
+        DataKey::UsdcToken,
+        DataKey::PlatformWallet,
+        DataKey::EventRegistry,
+        DataKey::OracleAddress,
+        DataKey::SlippageBps,
+    ]
+}
+
+/// Bumps the TTL of every core configuration entry that exists.
+///
+/// Called from `initialize` so a fresh deployment starts with all config keys
+/// at the full bump target. Later reads and writes of each key bump it again.
+pub fn bump_config(env: &Env) {
+    for key in config_keys() {
+        bump_persistent_if_present(env, &key);
+    }
+}
+
+/// Extend the TTL of the contract's *instance* storage so it lives for at
+/// least another [`INSTANCE_BUMP_AMOUNT`] ledgers (≈ 90 days).
+///
+/// Instance storage holds infrequently-changed configuration (e.g. admin
+/// address, initialized flag).  This helper should be called on any mutating
+/// entry point that touches instance keys.
+pub fn bump_instance(env: &Env) {
+    env.storage()
+        .instance()
+        .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+}
+
 pub fn set_admin(env: &Env, admin: &Address) {
     env.storage().persistent().set(&DataKey::Admin, admin);
+    bump_persistent(env, &DataKey::Admin);
 }
 
 pub fn get_admin(env: &Env) -> Option<Address> {
+    bump_persistent_if_present(env, &DataKey::Admin);
     env.storage().persistent().get(&DataKey::Admin)
 }
 
@@ -135,9 +242,11 @@ pub fn set_usdc_token(env: &Env, address: Address) {
     env.storage()
         .persistent()
         .set(&DataKey::UsdcToken, &address);
+    bump_persistent(env, &DataKey::UsdcToken);
 }
 
 pub fn get_usdc_token(env: &Env) -> Address {
+    bump_persistent_if_present(env, &DataKey::UsdcToken);
     env.storage()
         .persistent()
         .get(&DataKey::UsdcToken)
@@ -148,9 +257,11 @@ pub fn set_platform_wallet(env: &Env, address: Address) {
     env.storage()
         .persistent()
         .set(&DataKey::PlatformWallet, &address);
+    bump_persistent(env, &DataKey::PlatformWallet);
 }
 
 pub fn get_platform_wallet(env: &Env) -> Address {
+    bump_persistent_if_present(env, &DataKey::PlatformWallet);
     env.storage()
         .persistent()
         .get(&DataKey::PlatformWallet)
@@ -161,13 +272,27 @@ pub fn set_event_registry(env: &Env, address: Address) {
     env.storage()
         .persistent()
         .set(&DataKey::EventRegistry, &address);
+    bump_persistent(env, &DataKey::EventRegistry);
 }
 
 pub fn get_event_registry(env: &Env) -> Address {
+    bump_persistent_if_present(env, &DataKey::EventRegistry);
     env.storage()
         .persistent()
         .get(&DataKey::EventRegistry)
         .expect("Event registry not set")
+}
+
+pub fn set_pro_subscription_contract(env: &Env, address: Address) {
+    env.storage()
+        .persistent()
+        .set(&DataKey::ProSubscriptionContract, &address);
+}
+
+pub fn get_pro_subscription_contract(env: &Env) -> Option<Address> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::ProSubscriptionContract)
 }
 
 pub fn set_initialized(env: &Env, value: bool) {
@@ -259,6 +384,32 @@ pub fn get_transfer_fee(env: &Env, event_id: String) -> Option<u32> {
         .get(&DataKey::TransferFee(event_id))
 }
 
+pub fn set_max_tickets_per_wallet(env: &Env, event_id: String, max: u32) {
+    env.storage()
+        .persistent()
+        .set(&WalletLimitKey::MaxTicketsPerWallet(event_id), &max);
+}
+
+pub fn get_max_tickets_per_wallet(env: &Env, event_id: String) -> u32 {
+    env.storage()
+        .persistent()
+        .get(&WalletLimitKey::MaxTicketsPerWallet(event_id))
+        .unwrap_or(0)
+}
+
+pub fn get_wallet_ticket_count(env: &Env, event_id: String, buyer: &Address) -> u32 {
+    env.storage()
+        .persistent()
+        .get(&WalletLimitKey::WalletTicketCount(event_id, buyer.clone()))
+        .unwrap_or(0)
+}
+
+pub fn set_wallet_ticket_count(env: &Env, event_id: String, buyer: &Address, count: u32) {
+    env.storage()
+        .persistent()
+        .set(&WalletLimitKey::WalletTicketCount(event_id, buyer.clone()), &count);
+}
+
 pub fn add_payment_to_event_index(env: &Env, event_id: String, payment_id: String) {
     if env
         .storage()
@@ -323,6 +474,54 @@ pub fn add_payment_to_buyer_index(env: &Env, buyer_address: Address, payment_id:
     env.storage()
         .persistent()
         .set(&DataKey::BuyerPayment(buyer_address, payment_id), &true);
+}
+
+/// Returns up to `limit` payment ids for `buyer_address`, starting at the
+/// zero-based position `start` of the same ordering `get_buyer_payments` uses.
+///
+/// Shards are walked in order and the walk stops as soon as the page is full,
+/// so shards after the page are never read. Shard lengths are taken from the
+/// stored shard rather than assumed to be `SHARD_SIZE`, because
+/// `remove_payment_from_buyer_index` can leave a shard partially filled; this
+/// keeps the result an exact slice of `get_buyer_payments`.
+pub fn get_buyer_payments_page(
+    env: &Env,
+    buyer_address: Address,
+    start: u32,
+    limit: u32,
+) -> Vec<String> {
+    let mut page = vec![env];
+    let count = get_buyer_payment_count(env, buyer_address.clone());
+    if count == 0 || limit == 0 || start >= count {
+        return page;
+    }
+
+    let end = start.saturating_add(limit);
+    let num_shards = count.div_ceil(SHARD_SIZE);
+    let mut position: u32 = 0;
+    for i in 0..num_shards {
+        if position >= end {
+            break;
+        }
+        let shard: Vec<String> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::BuyerPaymentShard(buyer_address.clone(), i))
+            .unwrap_or_else(|| vec![env]);
+        let len = shard.len();
+        let shard_end = position.saturating_add(len);
+        if shard_end <= start {
+            position = shard_end;
+            continue;
+        }
+        let from = start.saturating_sub(position);
+        let to = core::cmp::min(len, end - position);
+        for j in from..to {
+            page.push_back(shard.get_unchecked(j));
+        }
+        position = shard_end;
+    }
+    page
 }
 
 pub fn remove_payment_from_buyer_index(env: &Env, buyer_address: Address, payment_id: String) {
@@ -569,17 +768,45 @@ pub fn mark_discount_hash_used(env: &Env, hash: soroban_sdk::BytesN<32>) {
         .set(&DataKey::DiscountCodeUsed(hash), &true);
 }
 
-pub fn is_event_disputed(env: &Env, event_id: String) -> bool {
+// ── Event dispute override ────────────────────────────────────────────────────
+
+/// Persists an admin dispute override flag for `event_id`.
+///
+/// When set to `true`, `is_event_disputed` reports the event as disputed even
+/// if the `event_registry` does not report an open or voting dispute.
+pub fn set_event_dispute_override(env: &Env, event_id: &String, disputed: bool) {
+    env.storage().persistent().set(
+        &DisputeKey::EventDisputeOverride(event_id.clone()),
+        &disputed,
+    );
+}
+
+/// Returns the admin dispute override flag for `event_id` (defaults to `false`).
+pub fn get_event_dispute_override(env: &Env, event_id: &String) -> bool {
     env.storage()
         .persistent()
-        .get(&DataKey::DisputeStatus(event_id))
+        .get(&DisputeKey::EventDisputeOverride(event_id.clone()))
         .unwrap_or(false)
 }
 
-pub fn set_event_dispute_status(env: &Env, event_id: String, disputed: bool) {
+/// Removes any stored admin dispute override for `event_id`.
+pub fn clear_event_dispute_override(env: &Env, event_id: &String) {
     env.storage()
         .persistent()
-        .set(&DataKey::DisputeStatus(event_id), &disputed);
+        .remove(&DisputeKey::EventDisputeOverride(event_id.clone()));
+}
+
+pub fn is_event_cancelled_for_refund(env: &Env, event_id: &String) -> bool {
+    env.storage()
+        .persistent()
+        .get(&DataKey::EventCancelledForRefund(event_id.clone()))
+        .unwrap_or(false)
+}
+
+pub fn set_event_cancelled_for_refund(env: &Env, event_id: &String) {
+    env.storage()
+        .persistent()
+        .set(&DataKey::EventCancelledForRefund(event_id.clone()), &true);
 }
 
 // ── Oracle configuration ──────────────────────────────────────────────────────
@@ -588,22 +815,28 @@ pub fn set_oracle_address(env: &Env, address: &Address) {
     env.storage()
         .persistent()
         .set(&DataKey::OracleAddress, address);
+    bump_persistent(env, &DataKey::OracleAddress);
 }
 
 pub fn get_oracle_address(env: &Env) -> Option<Address> {
+    bump_persistent_if_present(env, &DataKey::OracleAddress);
     env.storage().persistent().get(&DataKey::OracleAddress)
 }
 
+pub const MAX_ALLOWED_SLIPPAGE_BPS: u32 = 500;
+
 pub fn set_slippage_bps(env: &Env, bps: u32) -> Result<(), TicketPaymentError> {
-    if bps > 5000 {
+    if bps > MAX_ALLOWED_SLIPPAGE_BPS {
         return Err(TicketPaymentError::InvalidSlippageBps);
     }
 
     env.storage().persistent().set(&DataKey::SlippageBps, &bps);
+    bump_persistent(env, &DataKey::SlippageBps);
     Ok(())
 }
 
 pub fn get_slippage_bps(env: &Env) -> u32 {
+    bump_persistent_if_present(env, &DataKey::SlippageBps);
     env.storage()
         .persistent()
         .get(&DataKey::SlippageBps)
@@ -798,4 +1031,191 @@ pub fn get_payments_by_status(env: &Env, event_id: String, status: PaymentStatus
         .persistent()
         .get(&DataKey::EventPaymentStatus(event_id, status))
         .unwrap_or_else(|| vec![env])
+}
+
+/// Stores the SHA-256 hash of the ticket secret for a payment.
+pub fn store_validation_hash(env: &Env, payment_id: &String, hash: &BytesN<32>) {
+    env.storage()
+        .persistent()
+        .set(&DataKey::ValidationHash(payment_id.clone()), hash);
+}
+
+/// Records the numeric ticket id -> payment_id association.
+pub fn set_ticket_payment_id(env: &Env, ticket_id: u64, payment_id: &String) {
+    env.storage()
+        .persistent()
+        .set(&TicketKey::TicketId(ticket_id), payment_id);
+}
+
+/// Resolves the payment_id associated with a numeric ticket id, if any.
+pub fn get_ticket_payment_id(env: &Env, ticket_id: u64) -> Option<String> {
+    env.storage()
+        .persistent()
+        .get(&TicketKey::TicketId(ticket_id))
+}
+
+/// Returns the next numeric ticket id and increments the sequence counter.
+pub fn next_ticket_id(env: &Env) -> u64 {
+    let next: u64 = env
+        .storage()
+        .persistent()
+        .get(&TicketKey::TicketIdCounter)
+        .unwrap_or(0);
+    env.storage()
+        .persistent()
+        .set(&TicketKey::TicketIdCounter, &(next + 1));
+    next
+}
+
+/// Retrieves the stored validation hash for a payment.
+pub fn get_validation_hash(env: &Env, payment_id: &String) -> Option<BytesN<32>> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::ValidationHash(payment_id.clone()))
+}
+
+/// Verifies that `raw_secret` hashes to the stored validation hash.
+pub fn verify_secret(env: &Env, payment_id: &String, raw_secret: &Bytes) -> bool {
+    match get_validation_hash(env, payment_id) {
+        Some(stored_hash) => {
+            let computed: BytesN<32> = env.crypto().sha256(raw_secret).into();
+            computed == stored_hash
+        }
+        None => false,
+    }
+}
+
+// ── Per-event discount codes ──────────────────────────────────────────────────
+
+pub fn set_discount_code(env: &Env, event_id: String, code: String, data: &DiscountData) {
+    env.storage()
+        .persistent()
+        .set(&DataKey::DiscountCode(event_id, code), data);
+}
+
+pub fn get_discount_code(env: &Env, event_id: &String, code: &String) -> Option<DiscountData> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::DiscountCode(event_id.clone(), code.clone()))
+}
+
+/// Remove a per-event discount code. A missing entry reads exactly like an
+/// unknown code on the purchase path (`InvalidDiscountCode`).
+pub fn remove_discount_code(env: &Env, event_id: &String, code: &String) {
+    env.storage()
+        .persistent()
+        .remove(&DataKey::DiscountCode(event_id.clone(), code.clone()));
+}
+
+// ── Affiliate commission rates ────────────────────────────────────────────────
+
+/// Sets a per-event affiliate commission rate in basis points.
+/// Only rates in [1, 10000] are meaningful; 0 means "use default".
+pub fn set_affiliate_rate(env: &Env, event_id: String, affiliate: &Address, rate_bps: u32) {
+    env.storage().persistent().set(
+        &DataKey::AffiliateRate(event_id, affiliate.clone()),
+        &rate_bps,
+    );
+}
+
+/// Returns the affiliate-specific commission rate for (event_id, affiliate), if set.
+pub fn get_affiliate_rate(env: &Env, event_id: &String, affiliate: &Address) -> Option<u32> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::AffiliateRate(event_id.clone(), affiliate.clone()))
+}
+
+// ---------------------------------------------------------------------------
+// POAP (Proof of Attendance Protocol) storage helpers
+// ---------------------------------------------------------------------------
+
+/// Returns true if a POAP has already been minted for this payment_id.
+pub fn is_poap_minted(env: &Env, payment_id: &String) -> bool {
+    env.storage()
+        .persistent()
+        .get::<_, bool>(&DataKey::PoapMinted(payment_id.clone()))
+        .unwrap_or(false)
+}
+
+/// Marks the payment as having had its POAP minted, and adds the payment_id
+/// to the per-attendee sharded index.
+pub fn mark_poap_minted(env: &Env, payment_id: String, attendee: &Address) {
+    // Guard: idempotent
+    let key = DataKey::PoapMinted(payment_id.clone());
+    env.storage().persistent().set(&key, &true);
+
+    // Append to attendee index (sharded, same pattern as buyer payments)
+    let count_key = DataKey::PoapsByAttendeeCount(attendee.clone());
+    let count: u32 = env.storage().persistent().get(&count_key).unwrap_or(0u32);
+    let shard = count / SHARD_SIZE;
+    let shard_key = DataKey::PoapsByAttendee(attendee.clone(), shard);
+    let mut ids: Vec<String> = env
+        .storage()
+        .persistent()
+        .get(&shard_key)
+        .unwrap_or_else(|| vec![env]);
+    ids.push_back(payment_id);
+    env.storage().persistent().set(&shard_key, &ids);
+    env.storage().persistent().set(&count_key, &(count + 1));
+}
+
+/// Returns all POAP payment_ids earned by `attendee` across all shards.
+pub fn get_poaps_by_attendee(env: &Env, attendee: &Address) -> Vec<String> {
+    let count_key = DataKey::PoapsByAttendeeCount(attendee.clone());
+    let count: u32 = env.storage().persistent().get(&count_key).unwrap_or(0u32);
+    if count == 0 {
+        return vec![env];
+    }
+    let total_shards = count.div_ceil(SHARD_SIZE);
+    let mut all: Vec<String> = vec![env];
+    for shard in 0..total_shards {
+        let shard_key = DataKey::PoapsByAttendee(attendee.clone(), shard);
+        if let Some(ids) = env.storage().persistent().get::<_, Vec<String>>(&shard_key) {
+            for id in ids.iter() {
+                all.push_back(id);
+            }
+        }
+    }
+    all
+}
+
+// ── Escrow Storage ─────────────────────────────────────────────────────────────
+
+pub fn get_escrow_state(env: &Env, event_id: String) -> Option<EscrowState> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::EscrowState(event_id))
+}
+
+pub fn set_escrow_state(env: &Env, event_id: String, state: &EscrowState) {
+    env.storage()
+        .persistent()
+        .set(&DataKey::EscrowState(event_id), state);
+}
+
+pub fn store_escrow_milestone(
+    env: &Env,
+    event_id: String,
+    index: u32,
+    milestone: &EscrowMilestone,
+) {
+    env.storage()
+        .persistent()
+        .set(&DataKey::EscrowMilestone(event_id, index), milestone);
+}
+
+pub fn get_escrow_milestone(env: &Env, event_id: String, index: u32) -> Option<EscrowMilestone> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::EscrowMilestone(event_id, index))
+}
+
+pub fn init_escrow_state(env: &Env, event_id: String) -> EscrowState {
+    let state = EscrowState {
+        total_collected: 0,
+        total_released: 0,
+        milestones_reached: 0,
+    };
+    set_escrow_state(env, event_id, &state);
+    state
 }

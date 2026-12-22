@@ -1,19 +1,31 @@
-# <img src="apps/web/public/logo/agora%20logo.svg" alt="Agora Logo" width="50" /> Agora
+# Esure Docs
 
-**Plan Events. Bring People Together. Grow Communities.**
+The documentation source for the Esure project.
 
-Agora is an event and ticketing platform built for organizers, creators, and communities to create events, sell tickets, and manage attendees with ease. Built on [Stellar](https://stellar.org), it enables fast, low-cost, borderless payments using USDC.
+## Product definition
 
-**Live Demo:** [https://agora-web-eta.vercel.app/](https://agora-web-eta.vercel.app/)
+- [MVP specification](./MVP.md)
+- [System architecture](./ARCHITECTURE.md)
+- [Backend API contract](./API.md)
+- [Scenario format](./SCENARIOS.md)
+- [Issued asset payment lifecycle](./LIFECYCLE_ISSUED_ASSET_PAYMENT.md)
+- [Clean-room Windows and Unix setup](./CLEAN_ROOM_SETUP.md)
+- [Testnet safety checklist](./TESTNET_SAFETY_CHECKLIST.md)
+- [Live Testnet smoke-run guide](./TESTNET_SMOKE_GUIDE.md)
+- [Privacy and retention](./PRIVACY_AND_RETENTION.md)
+- [Contributor backlog](./BACKLOG.md)
 
-## Features
+## Planned content
 
-- **Event Management**: Create and customize event pages.
-- **Ticketing**: Sell tickets seamlessly with 0% platform fees on the Pro plan.
-- **Payments**: Instant payouts via Stellar USDC.
-- **Community**: Follow organizers and discover events.
+- Product overview and quick start
+- Scenario authoring guide
+- Frontend and backend integration guides
+- API reference
+- Soroban contract reference
+- Architecture and security decisions
+- Maintainer and contributor guides
 
-## Tech Stack
+## Status
 
 - **Frontend**: Next.js, React, Tailwind CSS, Framer Motion.
 - **Blockchain**: Stellar Smart Contracts (Soroban).
