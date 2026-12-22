@@ -9,8 +9,8 @@
  * constant, so the whole app agrees on what the env var means (issue #1789).
  */
 
-/** Host only, e.g. `http://localhost:8080`. No trailing slash, no `/api/v1`. */
-export const API_BASE_URL = (process.env.EXPO_PUBLIC_API_URL ?? 'http://localhost:8080').replace(/\/+$/, '');
+/** Host only, e.g. `http://localhost:3001`. No trailing slash, no `/api/v1`. */
+export const API_BASE_URL = (process.env.EXPO_PUBLIC_API_URL ?? 'http://localhost:3001').replace(/\/+$/, '');
 
 const API_VERSION_PREFIX = '/api/v1';
 
@@ -19,8 +19,8 @@ const API_VERSION_PREFIX = '/api/v1';
  * regardless of whether `path` has a leading slash.
  *
  * ```ts
- * apiUrl('/profile/tickets') // -> 'http://localhost:8080/api/v1/profile/tickets'
- * apiUrl('profile/tickets')  // -> 'http://localhost:8080/api/v1/profile/tickets'
+ * apiUrl('/profile/tickets') // -> 'http://localhost:3001/api/v1/profile/tickets'
+ * apiUrl('profile/tickets')  // -> 'http://localhost:3001/api/v1/profile/tickets'
  * ```
  */
 export function apiUrl(path: string): string {

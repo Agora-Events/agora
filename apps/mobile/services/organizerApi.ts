@@ -19,7 +19,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
  *   - GET  /events/:id/roster?q=
  */
 
-const API_BASE = process.env.EXPO_PUBLIC_API_URL || 'http://localhost:8080/api/v1';
+const API_BASE = process.env.EXPO_PUBLIC_API_URL || 'http://localhost:3001/api/v1';
 
 /**
  * Thrown when the backend returns 404 for an organizer endpoint that is not

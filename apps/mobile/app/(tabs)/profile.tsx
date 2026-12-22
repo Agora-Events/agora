@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import {
   View,
   Text,
@@ -26,17 +26,24 @@ export default function ProfileScreen() {
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [loadingBalances, setLoadingBalances] = useState(false);
+  const [lastUpdatedAt, setLastUpdatedAt] = useState<Date | null>(null);
+  const [submittingTrustline, setSubmittingTrustline] = useState(false);
+  const trustlineSubmissionRef = useRef(false);
+  const balanceRequestRef = useRef(false);
 
   const isValidPublicKey = (value: string) => /^G[A-Z2-7]{55}$/.test(value);
 
-  const loadBalances = useCallback(async (address: string) => {
+  const loadBalances = useCallback(async (address: string, preserveStatus = false) => {
+    if (balanceRequestRef.current) return;
+    balanceRequestRef.current = true;
     setLoadingBalances(true);
     setErrorMessage(null);
-    setStatusMessage(null);
+    if (!preserveStatus) setStatusMessage(null);
 
     try {
       const result = await StellarWalletManager.getBalances(address);
       setBalances(result);
+      setLastUpdatedAt(new Date());
 
       if (!result.accountExists) {
         setErrorMessage('This account does not exist on the Stellar Testnet.');
@@ -44,9 +51,9 @@ export default function ProfileScreen() {
         setErrorMessage('USDC trustline is not active for this account.');
       }
     } catch {
-      setErrorMessage('Unable to load Stellar balances.');
-      setBalances(null);
+      setErrorMessage('Network error: Unable to load Stellar balances. Previously loaded values are stale.');
     } finally {
+      balanceRequestRef.current = false;
       setLoadingBalances(false);
     }
   }, []);
@@ -113,16 +120,27 @@ export default function ProfileScreen() {
   };
 
   const handleAddTrustline = async () => {
-    if (!publicKey) return;
-    setStatusMessage(null);
+    if (!publicKey || trustlineSubmissionRef.current) return;
+    trustlineSubmissionRef.current = true;
+    setSubmittingTrustline(true);
     setErrorMessage(null);
+    setStatusMessage('Submitting USDC trustline...');
 
-    const result = await StellarWalletManager.submitUSDCTrustline();
-    if (result.success) {
-      setStatusMessage(result.message);
-      await loadBalances(publicKey);
-    } else {
-      setErrorMessage(result.message);
+    try {
+      const result = await StellarWalletManager.submitUSDCTrustline();
+      if (result.success) {
+        setStatusMessage(result.message);
+        await loadBalances(publicKey, true);
+      } else {
+        setStatusMessage(null);
+        setErrorMessage(result.message);
+      }
+    } catch {
+      setStatusMessage(null);
+      setErrorMessage('Unable to submit the USDC trustline. Check your connection and retry.');
+    } finally {
+      trustlineSubmissionRef.current = false;
+      setSubmittingTrustline(false);
     }
   };
 
@@ -150,18 +168,37 @@ export default function ProfileScreen() {
             <View style={styles.balanceItem}>
               <Text style={styles.balanceLabel}>XLM Balance</Text>
               <Text style={styles.balanceValue}>
-                {loadingBalances ? 'Loading...' : balances?.xlmBalance ?? '---'}
+                {balances?.xlmBalance ?? (loadingBalances ? 'Loading...' : '---')}
               </Text>
             </View>
             <View style={styles.balanceItem}>
               <Text style={styles.balanceLabel}>USDC Balance</Text>
               <Text style={styles.balanceValue}>
-                {loadingBalances ? 'Loading...' : balances?.usdcBalance ?? '---'}
+                {balances?.usdcBalance ?? (loadingBalances ? 'Loading...' : '---')}
               </Text>
             </View>
           </View>
 
+          {publicKey ? (
+            <>
+              <Text style={styles.balanceUpdatedText}>
+                {lastUpdatedAt ? `Last updated ${lastUpdatedAt.toLocaleTimeString()}` : 'Balances not updated yet'}
+              </Text>
+              <Button
+                title="Refresh Balances"
+                onPress={() => loadBalances(publicKey)}
+                variant="outline"
+                style={styles.actionButton}
+                loading={loadingBalances}
+                disabled={loadingBalances}
+              />
+            </>
+          ) : null}
+
           {errorMessage ? <Text style={styles.warningText}>{errorMessage}</Text> : null}
+          {balances && errorMessage?.startsWith('Network error:') ? (
+            <Text style={styles.staleText}>Showing stale balances from the last successful update.</Text>
+          ) : null}
           {statusMessage ? <Text style={styles.statusText}>{statusMessage}</Text> : null}
 
           <Input
@@ -196,6 +233,8 @@ export default function ProfileScreen() {
               onPress={handleAddTrustline}
               variant="primary"
               style={styles.actionButton}
+              loading={submittingTrustline}
+              disabled={submittingTrustline}
             />
           ) : null}
         </View>
@@ -271,6 +310,16 @@ const styles = StyleSheet.create({
     fontSize: 16,
     color: Colors.primaryText,
     fontFamily: 'SpaceMono',
+  },
+  balanceUpdatedText: {
+    color: Colors.secondaryText,
+    fontSize: 12,
+    marginTop: 12,
+  },
+  staleText: {
+    color: Colors.primaryYellow,
+    fontSize: 13,
+    marginTop: 8,
   },
   warningText: {
     color: Colors.accentRed,
