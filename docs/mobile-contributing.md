@@ -141,6 +141,16 @@ apps/mobile/
 
 See the [Mobile App (Expo) troubleshooting FAQ](TROUBLESHOOTING.md#mobile-app-expo-troubleshooting) for Metro, backend networking, Expo Go/native-module, camera permission, and secure-storage recovery steps. The backend defaults to port `3001`; Metro defaults to `8081`.
 
+For organizer staking, event selection, QR/NFC admission, live metrics,
+offline queues, and gate operations, see the
+[Mobile Organizer Guide](mobile-organizer-guide.md).
+
+For secure storage, wallet replacement, backup, and recovery, see
+[Mobile Wallet Key Storage and Recovery](mobile-wallet-recovery.md).
+
+For screen-reader, dynamic-type, focus, and touch-target verification, follow
+the [Mobile Accessibility Verification Checklist](mobile-accessibility-checklist.md).
+
 ---
 
 ## 9. Submitting Pull Requests
@@ -156,4 +166,7 @@ See the [Mobile App (Expo) troubleshooting FAQ](TROUBLESHOOTING.md#mobile-app-ex
    pnpm test
    ```
 3. Commit with concise, descriptive commit messages following the Conventional Commits specification.
-4. Open a pull request against `Agora-Events/agora`.
+4. Complete the
+   [Mobile Accessibility Verification Checklist](mobile-accessibility-checklist.md)
+   for UI changes and include the requested evidence in the pull request.
+5. Open a pull request against `Agora-Events/agora`.
