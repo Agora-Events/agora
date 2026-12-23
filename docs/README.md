@@ -4,8 +4,14 @@
 
 - [CONTRIBUTING.md](CONTRIBUTING.md) — entry point for contributing to the repository
 - [DEVELOPMENT_SETUP.md](DEVELOPMENT_SETUP.md) — local development environment setup
+- [MOBILE_SETUP.md](MOBILE_SETUP.md) — install, configure, and run the Expo mobile app locally
+- [mobile-contributing.md](mobile-contributing.md) — mobile development workflow, tests, and pull request guidance
 - [TROUBLESHOOTING.md](TROUBLESHOOTING.md) — common setup problems and fixes
 - [TESTING.md](TESTING.md) — testing strategy and commands
+
+## Mobile release
+
+- [MOBILE_STORE_RELEASE_CHECKLIST.md](MOBILE_STORE_RELEASE_CHECKLIST.md) — maintainer review of App Store and Google Play listings, permissions, privacy disclosures, and versioning
 
 ## Reference
 
