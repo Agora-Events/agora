@@ -1,4 +1,4 @@
-# Mobile app (Expo)
+# Mobile App Setup (Expo)
 
 ## Prerequisites
 
