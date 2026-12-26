@@ -50,7 +50,7 @@ Before getting started, make sure you have installed:
    ```
    Set your backend API endpoint in `apps/mobile/.env`:
    ```ini
-   EXPO_PUBLIC_API_URL=http://localhost:8080
+   EXPO_PUBLIC_API_URL=http://localhost:3001
    ```
 
 ---
@@ -61,9 +61,9 @@ The mobile app communicates with the Agora backend server. When running locally,
 
 | Target Platform | `EXPO_PUBLIC_API_URL` Value | Notes |
 |---|---|---|
-| **iOS Simulator** | `http://localhost:8080` | Shares localhost directly with macOS host |
-| **Android Emulator** | `http://10.0.2.2:8080` | `10.0.2.2` maps to the host machine's loopback interface |
-| **Physical Device (Expo Go)** | `http://<YOUR_LAN_IP>:8080` (e.g. `http://192.168.1.150:8080`) | Device and development computer must be connected to the same Wi-Fi network |
+| **iOS Simulator** | `http://localhost:3001` | Shares localhost directly with macOS host |
+| **Android Emulator** | `http://10.0.2.2:3001` | `10.0.2.2` maps to the host machine's loopback interface |
+| **Physical Device (Expo Go)** | `http://<YOUR_LAN_IP>:3001` (e.g. `http://192.168.1.150:3001`) | Device and development computer must be connected to the same Wi-Fi network |
 
 To start the backend server locally (from repository root):
 ```bash
@@ -139,24 +139,17 @@ apps/mobile/
 
 ## 8. Troubleshooting Common Issues
 
-### Metro Cache Issues
-If you encounter module resolution errors or stale code:
-```bash
-npx expo start --clear
-# or
-pnpm start -- --reset-cache
-```
+See the [Mobile App (Expo) troubleshooting FAQ](TROUBLESHOOTING.md#mobile-app-expo-troubleshooting) for Metro, backend networking, Expo Go/native-module, camera permission, and secure-storage recovery steps. The backend defaults to port `3001`; Metro defaults to `8081`.
 
-### Port Conflicts
-If port 8081 is already in use by another process:
-```bash
-pnpm start -- --port 8082
-```
+For organizer staking, event selection, QR/NFC admission, live metrics,
+offline queues, and gate operations, see the
+[Mobile Organizer Guide](mobile-organizer-guide.md).
 
-### Network Request Failures on Physical Device
-1. Confirm your computer and phone are connected to the exact same Wi-Fi network.
-2. Check firewall settings to ensure incoming connections on your backend port (e.g. 8080) are permitted.
-3. Test your computer's LAN IP in your phone's browser: `http://<YOUR_IP>:8080/health`.
+For secure storage, wallet replacement, backup, and recovery, see
+[Mobile Wallet Key Storage and Recovery](mobile-wallet-recovery.md).
+
+For screen-reader, dynamic-type, focus, and touch-target verification, follow
+the [Mobile Accessibility Verification Checklist](mobile-accessibility-checklist.md).
 
 ---
 
@@ -173,4 +166,7 @@ pnpm start -- --port 8082
    pnpm test
    ```
 3. Commit with concise, descriptive commit messages following the Conventional Commits specification.
-4. Open a pull request against `Agora-Events/agora`.
+4. Complete the
+   [Mobile Accessibility Verification Checklist](mobile-accessibility-checklist.md)
+   for UI changes and include the requested evidence in the pull request.
+5. Open a pull request against `Agora-Events/agora`.

@@ -69,7 +69,10 @@ export function useStellarNetwork(): StellarNetworkState {
 
   const fetchNetwork = useCallback(async () => {
     try {
-      const details = await getNetworkDetails();
+      const details = (await getNetworkDetails()) as {
+        networkPassphrase?: string;
+        error?: unknown;
+      };
       // getNetworkDetails returns an error field when Freighter is not
       // installed or the extension denied the request.
       if (details.error) {

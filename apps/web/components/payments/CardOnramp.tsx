@@ -12,6 +12,11 @@ interface CardOnrampProps {
   onError?: (err: Error) => void;
 }
 
+export const isCardOnrampEnabled = () =>
+  process.env.NEXT_PUBLIC_ENABLE_CARD_ONRAMP === "true";
+
+const isProduction = () => process.env.NODE_ENV === "production";
+
 /**
  * Lightweight wrapper for a fiat-to-crypto onramp widget.
  *
@@ -20,7 +25,19 @@ interface CardOnrampProps {
  * does not ship API keys. Replace the stubbed `openWidget` logic with
  * the official provider SDK according to their docs.
  */
-export default function CardOnramp({ amountUsd, receivingAddress, onSuccess, onCancel, onError }: CardOnrampProps) {
+export default function CardOnramp({
+  amountUsd,
+  receivingAddress,
+  onSuccess,
+  onCancel,
+  onError,
+}: CardOnrampProps) {
+  if (!isCardOnrampEnabled()) {
+    return null;
+  }
+
+  const testMode = !isProduction();
+
   const openWidget = async () => {
     try {
       // Real integration point:
@@ -28,9 +45,13 @@ export default function CardOnramp({ amountUsd, receivingAddress, onSuccess, onC
       // - Configure the widget with `amountUsd` and `receivingAddress`
       // - Open the widget and listen for success/cancel/error events
 
+      if (isProduction()) {
+        throw new Error("Card onramp is not available in production.");
+      }
+
       // STUB: Simulate user completing a purchase and the onramp
       // delivering funds to a newly created wallet address.
-      toast('Opening payment widget...');
+      toast("Opening payment widget (test mode)...");
       await new Promise((r) => setTimeout(r, 1200));
 
       // Simulated funded wallet address returned by the onramp provider
@@ -46,10 +67,15 @@ export default function CardOnramp({ amountUsd, receivingAddress, onSuccess, onC
 
   return (
     <div className="flex flex-col gap-4">
+      {testMode && (
+        <p className="text-xs font-semibold uppercase tracking-wide text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+          Test mode: simulated card onramp (no real payment)
+        </p>
+      )}
       <p className="text-sm text-black/60">
-        Pay with a credit or debit card. The onramp provider will convert your
-        fiat payment into USDC and deposit it into a Stellar wallet so Agora can
-        complete the purchase. No card details are processed by Agora's backend.
+        Pay with a credit or debit card. The onramp provider will convert your fiat payment into
+        USDC and deposit it into a Stellar wallet so Agora can complete the purchase. No card
+        details are processed by Agora&apos;s backend.
       </p>
 
       <div className="flex gap-2">

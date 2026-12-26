@@ -42,6 +42,16 @@ export function getTiersForEvent(eventId: string | undefined): TicketTierOption[
 }
 
 /**
+ * Known tier data for an event, or undefined when this client has no price
+ * source for it. Price filtering uses this to distinguish "no price data"
+ * from a free ticket (issue #1904).
+ */
+export function getKnownTiersForEvent(eventId: string | undefined): TicketTierOption[] | undefined {
+  if (!eventId) return undefined;
+  return MOCK_TIERS_BY_EVENT[eventId];
+}
+
+/**
  * Total tickets left across all tiers, or undefined when no tier reports a
  * count (so callers can distinguish "sold out" from "unknown").
  */

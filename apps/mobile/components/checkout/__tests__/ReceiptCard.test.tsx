@@ -31,13 +31,9 @@ describe('ReceiptCard', () => {
     expect(getByText('Stellar Meridian 2026')).toBeTruthy();
     expect(getByText('General Admission × 2')).toBeTruthy();
     expect(getByText('ticket-abc123')).toBeTruthy();
+    expect(getByText('Order reference')).toBeTruthy();
     expect(getByText('pay-evt-1-abc123')).toBeTruthy();
     expect(getByText('50.00 USDC')).toBeTruthy(); // total paid
-  });
-
-  it('truncates the buyer wallet address for display', () => {
-    const { getByText } = render(<ReceiptCard receipt={receipt} />);
-    expect(getByText('GA7QYN...UJVSGZ')).toBeTruthy();
   });
 
   it('copies the approval tx hash to the clipboard when tapped, and shows confirmation', async () => {

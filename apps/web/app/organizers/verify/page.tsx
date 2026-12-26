@@ -8,6 +8,18 @@ import { useAuth } from "@/hooks/useAuth";
 import Image from "next/image";
 import Link from "next/link";
 import { toast } from "sonner";
+import {
+  Contract,
+  Transaction,
+  TransactionBuilder,
+  nativeToScVal,
+  scValToNative,
+  rpc,
+} from "@stellar/stellar-sdk";
+import { getStellarConfig } from "@/lib/stellar/config";
+import { getSorobanRpcServer } from "@/lib/stellar/client";
+import { parseAndLogError } from "@/lib/stellar/error-parser";
+import { StellarExplorerLink } from "@/components/stellar/stellar-explorer-link";
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -49,38 +61,142 @@ function formatCountdown(totalSeconds: number): string {
   return parts.join(" ");
 }
 
-/**
- * Builds a mock XDR transaction payload string.
- * In production this would call the Stellar SDK to build a real
- * InvokeHostFunction operation against the staking contract.
- */
-function buildStakeXdr(walletAddress: string, amountXlm: number): string {
-  const encoded = btoa(
-    JSON.stringify({
-      op: "invoke_host_function",
-      contract: "CSTAKE_CONTRACT_ADDRESS_PLACEHOLDER",
-      function: "stake",
-      args: [walletAddress, (amountXlm * 10_000_000).toString()],
-      network: "testnet",
-    }),
+async function invokeRegistryMethod(
+  walletAddress: string,
+  method: "stake_collateral" | "unstake_collateral",
+  args: { type: string; value: unknown }[],
+): Promise<string> {
+  const freighter = await import("@stellar/freighter-api");
+  const connected = await freighter.isConnected();
+  const isConnected =
+    typeof connected === "boolean"
+      ? connected
+      : Boolean((connected as any)?.isConnected);
+  if (!isConnected) {
+    throw new Error("Connect Freighter wallet to continue.");
+  }
+
+  const config = getStellarConfig();
+  const server = getSorobanRpcServer();
+  const contract = new Contract(config.eventContractId);
+  const sourceAccount = await server.getAccount(walletAddress);
+
+  const tx = new TransactionBuilder(sourceAccount, {
+    fee: "100",
+    networkPassphrase: config.networkPassphrase,
+  })
+    .addOperation(
+      contract.call(
+        method,
+        ...args.map((a) => nativeToScVal(a.value as any, { type: a.type as any })),
+      ),
+    )
+    .setTimeout(30)
+    .build();
+
+  const prepared = await server.prepareTransaction(tx);
+  const signed = await freighter.signTransaction(prepared.toXDR(), {
+    networkPassphrase: config.networkPassphrase,
+  });
+  const signedXdr =
+    typeof signed === "string" ? signed : (signed as { signedTxXdr: string }).signedTxXdr;
+  if (!signedXdr) {
+    throw new Error("Wallet did not return a signed transaction.");
+  }
+
+  const submitted = await server.sendTransaction(
+    new Transaction(signedXdr, config.networkPassphrase),
   );
-  return `AAAAAQAAAA${encoded.slice(0, 40)}...`;
+  if (submitted.status === "ERROR") {
+    throw new Error("Transaction was rejected by the network.");
+  }
+  if (!submitted.hash) {
+    throw new Error("No transaction hash returned.");
+  }
+
+  for (let i = 0; i < 30; i++) {
+    const result = await server.getTransaction(submitted.hash);
+    if (result.status === "SUCCESS") return submitted.hash;
+    if (result.status === "FAILED") {
+      throw new Error("Transaction failed on-chain.");
+    }
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+
+  throw new Error("Transaction submitted but confirmation timed out.");
 }
 
-/**
- * Builds a mock XDR payload for initiating an unstake.
- */
-function buildUnstakeXdr(walletAddress: string): string {
-  const encoded = btoa(
-    JSON.stringify({
-      op: "invoke_host_function",
-      contract: "CSTAKE_CONTRACT_ADDRESS_PLACEHOLDER",
-      function: "begin_unstake",
-      args: [walletAddress],
-      network: "testnet",
-    }),
-  );
-  return `AAAAAQAAAA${encoded.slice(0, 40)}...`;
+function toNumber(value: unknown): number {
+  if (typeof value === "number") return value;
+  if (typeof value === "bigint") return Number(value);
+  if (typeof value === "string") return Number(value);
+  return 0;
+}
+
+async function fetchOrganizerStake(walletAddress: string): Promise<StakeState> {
+  const config = getStellarConfig();
+  const server = getSorobanRpcServer();
+  const contract = new Contract(config.eventContractId);
+
+  let sourceAccount;
+  try {
+    sourceAccount = await server.getAccount(walletAddress);
+  } catch {
+    sourceAccount = {
+      accountId: () => walletAddress,
+      sequenceNumber: () => "0",
+      incrementSequenceNumber: () => {},
+    };
+  }
+
+  const tx = new TransactionBuilder(sourceAccount as any, {
+    fee: "100",
+    networkPassphrase: config.networkPassphrase,
+  })
+    .addOperation(
+      contract.call(
+        "get_organizer_stake",
+        nativeToScVal(walletAddress, { type: "address" }),
+      ),
+    )
+    .setTimeout(30)
+    .build();
+
+  const sim = await server.simulateTransaction(tx);
+  if (rpc.Api.isSimulationError(sim)) {
+    throw new Error(sim.error || "Failed to simulate stake lookup.");
+  }
+  const retval = (sim as any).result?.retval;
+  if (!retval) {
+    return {
+      stakedAmount: 0,
+      isVerified: false,
+      unstakeLockupEndsAt: null,
+      isPendingWithdrawal: false,
+    };
+  }
+
+  const native = scValToNative(retval);
+  if (!native) {
+    return {
+      stakedAmount: 0,
+      isVerified: false,
+      unstakeLockupEndsAt: null,
+      isPendingWithdrawal: false,
+    };
+  }
+
+  // native may be a map/object with fields like amount, is_verified, staked_at
+  const amountRaw = native.amount ?? native.staked_amount ?? 0;
+  const amount = toNumber(amountRaw) / 10_000_000;
+  const isVerified = Boolean(native.is_verified ?? false);
+
+  return {
+    stakedAmount: amount,
+    isVerified,
+    unstakeLockupEndsAt: null,
+    isPendingWithdrawal: false,
+  };
 }
 
 // ─── Sub-components ───────────────────────────────────────────────────────────
@@ -143,93 +259,6 @@ function LoadingSkeleton() {
   );
 }
 
-/** XDR payload modal */
-function XdrModal({
-  xdr,
-  title,
-  onClose,
-}: {
-  xdr: string;
-  title: string;
-  onClose: () => void;
-}) {
-  const copy = () => {
-    navigator.clipboard.writeText(xdr).then(() => toast.success("XDR copied to clipboard"));
-  };
-
-  return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="xdr-modal-title"
-    >
-      <div className="bg-base w-full max-w-2xl rounded-3xl border-2 border-black shadow-[-8px_8px_0_rgba(0,0,0,1)] p-8 flex flex-col gap-6">
-        <div className="flex items-center justify-between">
-          <h2 id="xdr-modal-title" className="text-2xl font-extrabold italic">
-            {title}
-          </h2>
-          <button
-            onClick={onClose}
-            aria-label="Close modal"
-            className="w-10 h-10 rounded-full border-2 border-black flex items-center justify-center hover:bg-surface transition-colors"
-          >
-            ✕
-          </button>
-        </div>
-
-        <p className="text-sm text-black/70">
-          Sign this XDR payload with your Stellar wallet (e.g. Freighter) and
-          submit it to the network.
-        </p>
-
-        <textarea
-          readOnly
-          value={xdr}
-          rows={5}
-          aria-label="XDR transaction payload"
-          className="w-full font-mono text-xs bg-ink text-accent rounded-xl border-2 border-black p-4 resize-none outline-none focus-visible:ring-2 focus-visible:ring-accent"
-        />
-
-        <div className="flex flex-col sm:flex-row gap-4">
-          <Button
-            onClick={copy}
-            backgroundColor="bg-accent"
-            textColor="text-black"
-            shadowColor="rgba(0,0,0,1)"
-            className="flex-1 font-bold"
-          >
-            Copy XDR
-          </Button>
-          <a
-            href="https://laboratory.stellar.org/#txsigner"
-            target="_blank"
-            rel="noreferrer"
-            className="flex-1"
-          >
-            <Button
-              backgroundColor="bg-white"
-              textColor="text-black"
-              shadowColor="rgba(0,0,0,1)"
-              className="w-full font-bold"
-            >
-              Open in Stellar Lab ↗
-            </Button>
-          </a>
-          <Button
-            onClick={onClose}
-            backgroundColor="bg-surface"
-            textColor="text-black"
-            shadowColor="rgba(0,0,0,0.3)"
-            className="font-bold"
-          >
-            Cancel
-          </Button>
-        </div>
-      </div>
-    </div>
-  );
-}
 
 // ─── Countdown timer hook ─────────────────────────────────────────────────────
 
@@ -306,7 +335,7 @@ function StakeInput({
 export default function OrganizerVerifyPage() {
   const { user, walletAddress, isLoading: authLoading } = useAuth();
 
-  // Simulated on-chain state — in production, fetch from a Soroban RPC call.
+  // On-chain state — fetched from Soroban RPC.
   const [stakeState, setStakeState] = useState<StakeState>({
     stakedAmount: 0,
     isVerified: false,
@@ -317,32 +346,51 @@ export default function OrganizerVerifyPage() {
   const [stakeInput, setStakeInput] = useState("");
   const [stakeInputError, setStakeInputError] = useState("");
   const [isFetchingState, setIsFetchingState] = useState(true);
-  const [xdrModal, setXdrModal] = useState<{
-    xdr: string;
-    title: string;
-  } | null>(null);
+  const [fetchError, setFetchError] = useState<string | null>(null);
+
   const [isStaking, setIsStaking] = useState(false);
   const [isWithdrawing, setIsWithdrawing] = useState(false);
+  const [lastTxHash, setLastTxHash] = useState<string | null>(null);
 
   const countdown = useCountdown(stakeState.unstakeLockupEndsAt);
   const lockupExpired =
     stakeState.isPendingWithdrawal && countdown === 0;
 
-  // Simulate loading on-chain state
-  useEffect(() => {
-    if (authLoading) return;
-    const timer = setTimeout(() => {
-      // Mock: organizer has already staked 150 XLM and is verified
+  const loadStakeState = useCallback(async () => {
+    if (!walletAddress) {
+      setIsFetchingState(false);
       setStakeState({
-        stakedAmount: 150,
-        isVerified: true,
+        stakedAmount: 0,
+        isVerified: false,
         unstakeLockupEndsAt: null,
         isPendingWithdrawal: false,
       });
+      return;
+    }
+
+    setIsFetchingState(true);
+    setFetchError(null);
+    try {
+      const next = await fetchOrganizerStake(walletAddress);
+      setStakeState(next);
+    } catch (err) {
+      const parsed = parseAndLogError(err, "fetch organizer stake");
+      setFetchError(parsed.userMessage);
+      setStakeState({
+        stakedAmount: 0,
+        isVerified: false,
+        unstakeLockupEndsAt: null,
+        isPendingWithdrawal: false,
+      });
+    } finally {
       setIsFetchingState(false);
-    }, 800);
-    return () => clearTimeout(timer);
-  }, [authLoading]);
+    }
+  }, [walletAddress]);
+
+  useEffect(() => {
+    if (authLoading) return;
+    void loadStakeState();
+  }, [authLoading, loadStakeState]);
 
   const handleStake = useCallback(async () => {
     const amount = parseFloat(stakeInput);
@@ -350,55 +398,55 @@ export default function OrganizerVerifyPage() {
       setStakeInputError(`Minimum stake is ${MIN_STAKE_XLM} XLM`);
       return;
     }
+    if (!walletAddress) {
+      toast.error("Connect your wallet to stake.");
+      return;
+    }
     setStakeInputError("");
 
-    const address = walletAddress ?? "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+    const previous = stakeState;
     setIsStaking(true);
-
-    // Build the XDR payload (real impl would await Stellar SDK)
-    const xdr = buildStakeXdr(address, amount);
-
-    // Simulate network delay
-    await new Promise((r) => setTimeout(r, 600));
-    setIsStaking(false);
-
-    setXdrModal({ xdr, title: "Stake Collateral — Sign Transaction" });
-  }, [stakeInput, walletAddress]);
+    try {
+      const hash = await invokeRegistryMethod(walletAddress, "stake_collateral", [
+        { type: "address", value: walletAddress },
+        { type: "i128", value: BigInt(Math.round(amount * 10_000_000)) },
+      ]);
+      setLastTxHash(hash);
+      toast.success("Stake transaction confirmed.");
+      await loadStakeState();
+    } catch (err) {
+      const parsed = parseAndLogError(err, "stake collateral");
+      toast.error(parsed.userMessage);
+      setStakeState(previous);
+    } finally {
+      setIsStaking(false);
+    }
+  }, [stakeInput, walletAddress, stakeState, loadStakeState]);
 
   const handleWithdraw = useCallback(async () => {
     if (stakeState.isPendingWithdrawal && !lockupExpired) return;
-
-    const address = walletAddress ?? "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
-    setIsWithdrawing(true);
-
-    await new Promise((r) => setTimeout(r, 600));
-    setIsWithdrawing(false);
-
-    if (!stakeState.isPendingWithdrawal) {
-      // Initiate the lockup countdown
-      const xdr = buildUnstakeXdr(address);
-      setXdrModal({ xdr, title: "Initiate Withdrawal — Sign Transaction" });
-
-      setStakeState((prev) => ({
-        ...prev,
-        isPendingWithdrawal: true,
-        unstakeLockupEndsAt: Date.now() + UNSTAKE_LOCKUP_SECONDS * 1000,
-        isVerified: false,
-      }));
-    } else {
-      // Lockup has expired — complete the withdrawal
-      const xdr = buildUnstakeXdr(address);
-      setXdrModal({ xdr, title: "Complete Withdrawal — Sign Transaction" });
-      setStakeState((prev) => ({
-        ...prev,
-        stakedAmount: 0,
-        isPendingWithdrawal: false,
-        unstakeLockupEndsAt: null,
-        isVerified: false,
-      }));
-      toast.success("Withdrawal complete — collateral returned to your wallet");
+    if (!walletAddress) {
+      toast.error("Connect your wallet to unstake.");
+      return;
     }
-  }, [stakeState.isPendingWithdrawal, lockupExpired, walletAddress]);
+
+    const previous = stakeState;
+    setIsWithdrawing(true);
+    try {
+      const hash = await invokeRegistryMethod(walletAddress, "unstake_collateral", [
+        { type: "address", value: walletAddress },
+      ]);
+      setLastTxHash(hash);
+      toast.success("Unstake transaction confirmed.");
+      await loadStakeState();
+    } catch (err) {
+      const parsed = parseAndLogError(err, "unstake collateral");
+      toast.error(parsed.userMessage);
+      setStakeState(previous);
+    } finally {
+      setIsWithdrawing(false);
+    }
+  }, [stakeState.isPendingWithdrawal, lockupExpired, walletAddress, stakeState, loadStakeState]);
 
   // ── Unauthenticated gate ───────────────────────────────────────────────────
   if (!authLoading && !user) {
@@ -435,13 +483,6 @@ export default function OrganizerVerifyPage() {
     <main className="flex flex-col min-h-screen bg-base">
       <Navbar />
 
-      {xdrModal && (
-        <XdrModal
-          xdr={xdrModal.xdr}
-          title={xdrModal.title}
-          onClose={() => setXdrModal(null)}
-        />
-      )}
 
       <div className="flex-1 max-w-4xl w-full mx-auto px-4 lg:px-0 py-12 flex flex-col gap-10">
 
@@ -477,8 +518,32 @@ export default function OrganizerVerifyPage() {
 
         {authLoading || isFetchingState ? (
           <LoadingSkeleton />
+        ) : fetchError ? (
+          <div className="rounded-2xl border-2 border-black bg-white p-6 shadow-[-4px_4px_0_rgba(0,0,0,1)] flex flex-col gap-4">
+            <p className="font-semibold text-error" role="alert">
+              Failed to load stake status: {fetchError}
+            </p>
+            <div>
+              <Button
+                onClick={() => void loadStakeState()}
+                backgroundColor="bg-accent"
+                textColor="text-black"
+                shadowColor="rgba(0,0,0,1)"
+                className="font-bold"
+              >
+                Retry
+              </Button>
+            </div>
+          </div>
         ) : (
           <>
+            {lastTxHash && (
+              <div className="rounded-2xl border-2 border-black bg-white p-4 shadow-[-4px_4px_0_rgba(0,0,0,1)] flex items-center justify-between gap-4">
+                <span className="text-sm font-semibold text-black/70">Last transaction</span>
+                <StellarExplorerLink txHash={lastTxHash} variant="inline" />
+              </div>
+            )}
+
             {/* ── Stats row ── */}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-6">
               <StatCard

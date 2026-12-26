@@ -10,6 +10,9 @@ import { Inter } from "next/font/google";
 import { CookieBanner } from "@/components/layout/cookie-banner";
 import { LiveAnnouncer } from "@/components/ui/live-announcer";
 import { LocaleProvider } from "@/lib/i18n/locale-context";
+import { ThemeProvider } from "@/components/providers/theme-context";
+import { TestnetBanner } from "@/components/layout/testnet-banner";
+import { NetworkProvider } from "@/lib/stellar/network-context";
 import "./globals.css";
 
 const inter = Inter({
@@ -48,13 +51,6 @@ export const viewport: Viewport = {
   ],
 };
 
-import { Suspense } from "react";
-import LoadingBar from "@/components/ui/loading-bar";
-import { ThemeProvider } from "@/components/providers/theme-context";
-import { AttributionCapture } from "@/components/analytics/attribution-capture";
-import { TestnetBanner } from "@/components/layout/testnet-banner";
-import { NetworkProvider } from "@/lib/stellar/network-context";
-
 export default function RootLayout({
   children,
 }: Readonly<{
@@ -80,15 +76,7 @@ export default function RootLayout({
           Skip to main content
         </a>
         <LocaleProvider>
-          {/* ThemeProvider — pre-existing bug fix (Issue #1541 batch):
-              this was imported but never actually mounted, so any component
-              calling useTheme() (e.g. GuestNav's theme toggle) would throw.
-              Wiring it here is unrelated to the network switcher below but
-              was needed since GuestNav also renders the new NetworkSwitcher. */}
           <ThemeProvider>
-            {/* NetworkProvider — Issue #1541. Makes the active
-                Testnet/Mainnet selection available to the header's
-                NetworkSwitcher (and anything else) app-wide. */}
             <NetworkProvider>
               <LiveAnnouncer />
               {/* Testnet warning banner — Issue #1491.

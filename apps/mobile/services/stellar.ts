@@ -18,6 +18,16 @@ export interface TrustlineResult {
   message: string;
 }
 
+function accountHasUSDCTrustline(account: {
+  balances: Array<{ asset_type?: string; asset_code?: string; asset_issuer?: string }>;
+}): boolean {
+  return account.balances.some((balance) =>
+    balance.asset_type === 'credit_alphanum4' &&
+    balance.asset_code === USDC_ASSET_CODE &&
+    balance.asset_issuer === USDC_ISSUER
+  );
+}
+
 export class StellarWalletManager {
   static async saveSecretKey(secretKey: string): Promise<void> {
     await SecureStore.setItemAsync(STORAGE_KEY, secretKey, {
@@ -107,6 +117,13 @@ export class StellarWalletManager {
 
     try {
       const account = await server.loadAccount(keypair.publicKey());
+      if (accountHasUSDCTrustline(account)) {
+        return {
+          success: true,
+          message: 'USDC trustline is already active for this wallet.',
+        };
+      }
+
       const fee = await server.fetchBaseFee();
       const transaction = new TransactionBuilder(account, {
         fee: fee.toString(),
@@ -125,9 +142,21 @@ export class StellarWalletManager {
 
       return {
         success: true,
-        message: 'USDC trustline submitted on Stellar Testnet.',
+        message: 'USDC trustline confirmed on Stellar Testnet.',
       };
     } catch (error: any) {
+      try {
+        const account = await server.loadAccount(keypair.publicKey());
+        if (accountHasUSDCTrustline(account)) {
+          return {
+            success: true,
+            message: 'USDC trustline is active. The previous submission completed successfully.',
+          };
+        }
+      } catch {
+        // Keep the original submission failure when confirmation is unavailable.
+      }
+
       return {
         success: false,
         message: error?.response?.data?.extras?.result_codes?.operations?.[0] ||

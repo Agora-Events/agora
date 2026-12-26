@@ -1,0 +1,16 @@
+{
+  "applinks": {
+    "apps": [],
+    "details": [
+      {
+        "appID": "X7V8T8Z8K2.com.agora.events",
+        "paths": [
+          "/events/*",
+          "/event/*",
+          "/tickets/*",
+          "/ticket/*"
+        ]
+      }
+    ]
+  }
+}

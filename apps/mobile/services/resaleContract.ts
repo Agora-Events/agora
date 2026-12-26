@@ -202,6 +202,40 @@ export async function submitCancelResaleListing(paymentId: string): Promise<stri
   return hash;
 }
 
+/**
+ * Updates the price of an active listing — Issue #1919.
+ *
+ * Maps to the `update_resale_price` contract entry point. Only the listing's
+ * seller can call this; the contract rejects it with `Unauthorized` otherwise.
+ * Price is validated client-side against the cap first so the seller sees an
+ * error immediately rather than after a failed transaction.
+ */
+export async function submitUpdateResalePrice(
+  paymentId: string,
+  newPriceUsdc: number
+): Promise<ListForResaleResult> {
+  const keypair = await loadKeypair();
+  const account = await loadSorobanAccount(keypair.publicKey());
+
+  const contract = new Contract(TICKET_PAYMENT_CONTRACT_ID);
+  const { transaction, simulation } = await buildAndSimulateContractCall({
+    sourceAccount: account,
+    operation: contract.call(
+      'update_resale_price',
+      nativeToScVal(paymentId, { type: 'string' }),
+      nativeToScVal(usdcToStroops(newPriceUsdc), { type: 'i128' })
+    ),
+  });
+
+  const signed = signTransaction(transaction, keypair);
+  const { hash } = await submitTransaction(signed);
+  await pollTransactionUntilFinal(hash);
+
+  const retval = simulation.result?.retval;
+  if (!retval) throw new Error('Contract did not return the updated listing.');
+  return { hash, listing: parseListing(scValToNative(retval)) };
+}
+
 // ── Buying ──────────────────────────────────────────────────────────────────
 
 export type ResalePurchaseStage =

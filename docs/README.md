@@ -6,10 +6,14 @@
 - [DEVELOPMENT_SETUP.md](DEVELOPMENT_SETUP.md) — local development environment setup
 - [TROUBLESHOOTING.md](TROUBLESHOOTING.md) — common setup problems and fixes
 - [TESTING.md](TESTING.md) — testing strategy and commands
+- [mobile-organizer-guide.md](mobile-organizer-guide.md) — mobile organizer workflows, scanning, and gate operations
+- [mobile-wallet-recovery.md](mobile-wallet-recovery.md) — wallet key storage, replacement, backup, and recovery
+- [mobile-accessibility-checklist.md](mobile-accessibility-checklist.md) — manual VoiceOver/TalkBack and dynamic-type verification
 
 ## Reference
 
 - [API_REFERENCE.md](API_REFERENCE.md) — REST API endpoints
+- [webhooks.md](webhooks.md) — receiving and verifying organizer webhooks
 - [DATABASE_SCHEMA.md](DATABASE_SCHEMA.md) — data model reference
 - [COMPONENTS.md](COMPONENTS.md) — frontend component reference
 - [offline-vault-revocation.md](offline-vault-revocation.md) — offline vault revocation design

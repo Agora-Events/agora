@@ -60,6 +60,7 @@ const organizerProfiles = [
 const events = [
   {
     id: "seed-event-dev-meetup-past",
+    slug: "stellar-developer-meetup",
     title: "Stellar Developer Meetup",
     description: "Hands-on workshop for building with Stellar tooling.",
     startsAt: new Date("2026-05-01T18:00:00.000Z"), // past
@@ -75,6 +76,7 @@ const events = [
   },
   {
     id: "seed-event-builder-night-past",
+    slug: "community-builder-night",
     title: "Community Builder Night",
     description: "Networking event for local ecosystem builders.",
     startsAt: new Date("2026-03-01T17:00:00.000Z"), // past
@@ -91,6 +93,7 @@ const events = [
   },
   {
     id: "seed-event-payments-summit-future",
+    slug: "future-of-payments-summit",
     title: "Future of Payments Summit",
     description: "Panel and demos on modern payment rails.",
     startsAt: new Date("2026-10-20T09:00:00.000Z"), // future
@@ -106,6 +109,7 @@ const events = [
   },
   {
     id: "seed-event-summer-music-fest-future",
+    slug: "summer-music-festival",
     title: "Summer Music Festival",
     description: "An open-air festival featuring local and touring acts.",
     startsAt: new Date("2026-09-12T16:00:00.000Z"), // future
@@ -121,6 +125,7 @@ const events = [
   },
   {
     id: "seed-event-art-walk-past",
+    slug: "downtown-art-walk",
     title: "Downtown Art Walk",
     description: "Self-guided tour through local galleries and pop-up shows.",
     startsAt: new Date("2026-02-14T15:00:00.000Z"), // past
@@ -136,6 +141,7 @@ const events = [
   },
   {
     id: "seed-event-charity-run-future",
+    slug: "charity-5k-fun-run",
     title: "Charity 5K Fun Run",
     description: "A community run supporting local education initiatives.",
     startsAt: new Date("2026-11-08T07:00:00.000Z"), // future
@@ -151,6 +157,7 @@ const events = [
   },
   {
     id: "seed-event-food-festival-future",
+    slug: "street-food-festival",
     title: "Street Food Festival",
     description: "A weekend celebration of regional street food vendors.",
     startsAt: new Date("2026-09-26T11:00:00.000Z"), // future
@@ -166,6 +173,7 @@ const events = [
   },
   {
     id: "seed-event-founders-forum-past",
+    slug: "founders-forum",
     title: "Founders Forum",
     description: "A closed-door working session for early-stage founders.",
     startsAt: new Date("2026-04-18T13:00:00.000Z"), // past
@@ -182,6 +190,7 @@ const events = [
   },
   {
     id: "seed-event-wellness-retreat-future",
+    slug: "mindfulness-and-wellness-retreat",
     title: "Mindfulness & Wellness Retreat",
     description: "A day of guided sessions on stress management and health.",
     startsAt: new Date("2026-12-05T08:00:00.000Z"), // future
@@ -197,6 +206,7 @@ const events = [
   },
   {
     id: "seed-event-web3-bootcamp-future",
+    slug: "web3-bootcamp",
     title: "Web3 Bootcamp",
     description: "A three-day intensive on building on Soroban and Stellar.",
     startsAt: new Date("2026-10-05T09:00:00.000Z"), // future

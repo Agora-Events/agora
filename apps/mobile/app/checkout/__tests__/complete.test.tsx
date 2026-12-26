@@ -1,5 +1,5 @@
 import React from 'react';
-import { render, fireEvent } from '@testing-library/react-native';
+import { act, render, fireEvent } from '@testing-library/react-native';
 import CheckoutCompleteScreen from '../complete';
 import type { CheckoutReceipt } from '@/types/checkout';
 
@@ -45,8 +45,8 @@ describe('CheckoutCompleteScreen', () => {
   it('renders the receipt details and a plural ticket count message', () => {
     const { getByText, getAllByText } = render(<CheckoutCompleteScreen />);
 
-    expect(getByText("You're going!")).toBeTruthy();
-    expect(getByText('Your 2 tickets have been secured on-chain.')).toBeTruthy();
+    expect(getByText('Purchase complete')).toBeTruthy();
+    expect(getByText('Your 2 tickets have been secured.')).toBeTruthy();
     expect(getAllByText('Stellar Meridian 2026').length).toBeGreaterThanOrEqual(1);
     expect(getByText('ticket-abc123')).toBeTruthy();
   });
@@ -55,7 +55,7 @@ describe('CheckoutCompleteScreen', () => {
     mockParams = { receipt: JSON.stringify({ ...receipt, quantity: 1 }) };
     const { getByText, queryByText } = render(<CheckoutCompleteScreen />);
 
-    expect(getByText('Your ticket has been secured on-chain.')).toBeTruthy();
+    expect(getByText('Your ticket has been secured.')).toBeTruthy();
     expect(queryByText(/tickets have been secured/)).toBeNull();
   });
 
@@ -81,7 +81,22 @@ describe('CheckoutCompleteScreen', () => {
     const { getByText, queryByText } = render(<CheckoutCompleteScreen />);
 
     expect(getByText("We couldn't find your receipt.")).toBeTruthy();
-    expect(queryByText("You're going!")).toBeNull();
+    expect(queryByText('Purchase complete')).toBeNull();
+  });
+
+  it('renders a partial receipt with a copyable reference and no buyer wallet', async () => {
+    mockParams = {
+      receipt: JSON.stringify({ ticketId: 'ticket-partial', eventTitle: 'A Smaller Event' }),
+    };
+    const { getByText, getByTestId, queryByText } = render(<CheckoutCompleteScreen />);
+
+    expect(getByText('A Smaller Event')).toBeTruthy();
+    expect(getByText('Ticket tier unavailable × 1')).toBeTruthy();
+    await act(async () => {
+      fireEvent.press(getByTestId('order-reference'));
+    });
+    expect(require('expo-clipboard').setStringAsync).toHaveBeenCalledWith('ticket-partial');
+    expect(queryByText(/Buyer wallet/)).toBeNull();
   });
 
   it('shows the fallback state when the receipt param is malformed JSON', () => {

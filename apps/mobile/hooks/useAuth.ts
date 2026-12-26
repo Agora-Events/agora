@@ -13,12 +13,17 @@ export interface AuthState {
   login: (email: string, name?: string, walletAddress?: string) => void;
   logout: () => void;
   updateWalletAddress: (walletAddress: string) => void;
+  // Redirect tracking for deep links
+  redirectPath: string | null;
+  setRedirectPath: (path: string) => void;
+  clearRedirectPath: () => void;
 }
 
 export const useAuthStore = create<AuthState>((set) => ({
   token: null,
   user: null,
   isAuthenticated: false,
+  redirectPath: null,
   login: (email: string, name: string = 'Agora User', walletAddress: string = 'GDAGORA...') => {
     set({
       token: 'mock-jwt-token-agora',
@@ -31,6 +36,7 @@ export const useAuthStore = create<AuthState>((set) => ({
       token: null,
       user: null,
       isAuthenticated: false,
+      redirectPath: null,
     });
   },
   updateWalletAddress: (walletAddress: string) => {
@@ -39,6 +45,12 @@ export const useAuthStore = create<AuthState>((set) => ({
         ? { ...state.user, walletAddress }
         : { name: 'Agora User', email: '', walletAddress },
     }));
+  },
+  setRedirectPath: (path: string) => {
+    set({ redirectPath: path });
+  },
+  clearRedirectPath: () => {
+    set({ redirectPath: null });
   },
 }));
 

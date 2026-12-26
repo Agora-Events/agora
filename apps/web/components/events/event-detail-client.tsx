@@ -43,7 +43,7 @@ export function EventDetailClient({
         </div>
       )}
       {children}
-      {event && (
+      {event && event.id !== undefined && (
         <div className="mt-8 flex justify-start">
           <ReportEventLink eventId={event.id} />
         </div>

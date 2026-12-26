@@ -20,7 +20,7 @@ export default function ProfilePage() {
     <div className="min-h-screen bg-gray-50">
       <Navbar />
       
-      <div className="max-w-[1200px] mx-auto px-4 py-8">
+      <div className="max-w-[1200px] mx-auto p-6">
         {/* Two-column layout */}
         <div className="flex flex-col lg:flex-row gap-8">
           {/* Left column - Profile Sidebar */}

@@ -19,6 +19,21 @@ pub fn set_admin(env: &Env, admin: &Address) {
         .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
 }
 
+pub fn get_pending_admin(env: &Env) -> Option<Address> {
+    env.storage().instance().get(&DataKey::PendingAdmin)
+}
+
+pub fn set_pending_admin(env: &Env, pending: &Address) {
+    env.storage().instance().set(&DataKey::PendingAdmin, pending);
+    env.storage()
+        .instance()
+        .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+}
+
+pub fn remove_pending_admin(env: &Env) {
+    env.storage().instance().remove(&DataKey::PendingAdmin);
+}
+
 pub fn is_initialized(env: &Env) -> bool {
     env.storage()
         .instance()
@@ -53,7 +68,6 @@ pub fn get_payment_token(env: &Env) -> Option<Address> {
 }
 
 pub fn set_payment_token(env: &Env, token: &Address) {
-    env.storage().instance().set(&DataKey::PaymentToken, token);
     env.storage().instance().set(&DataKey::PaymentToken, token);
     env.storage()
         .instance()

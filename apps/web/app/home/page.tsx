@@ -555,17 +555,47 @@ export default function HomePage() {
     isAuthenticated ? "/api/v1/events" : null,
     fetcher,
   );
+  const { data: ticketsResponse, isLoading: isTicketsLoading } = useSWR(
+    isAuthenticated ? "/api/v1/profile/tickets" : null,
+    fetcher,
+  );
   const isLoading = isAuthLoading || isEventsLoading;
+  const isMyEventsLoading = isLoading || isTicketsLoading;
   const allEvents = data?.events || [];
 
-  const now = new Date().getTime();
+  const ticketsData = ticketsResponse?.data ?? ticketsResponse;
+  const upcomingTickets = ticketsData?.upcoming ?? [];
+  const pastTickets = ticketsData?.past ?? [];
+
+  const mapTicketsToEvents = (tickets: any[]) => {
+    const seenIds = new Set<string>();
+    const result: any[] = [];
+    for (const ticket of tickets) {
+      const eventId = ticket?.event_id;
+      if (!eventId || seenIds.has(eventId)) continue;
+      seenIds.add(eventId);
+      const matched = allEvents.find((e: any) => e.id === eventId);
+      if (matched) {
+        result.push(matched);
+      } else {
+        result.push({
+          id: eventId,
+          title: ticket.event_title ?? "Untitled Event",
+          start_time: ticket.event_start_time ?? ticket.created_at,
+          location: ticket.event_location ?? "",
+          image_url: ticket.event_image_url ?? undefined,
+        });
+      }
+    }
+    return result;
+  };
 
   // Filter for 'My Events'
-  const upcomingEvents = allEvents.filter((e: any) => new Date(e.start_time).getTime() > now); // assuming user has ticket logically mapped
+  const upcomingEvents = mapTicketsToEvents(upcomingTickets);
   const hostingEvents = userWallet
     ? allEvents.filter((e: any) => e.organizer_wallet === userWallet)
     : [];
-  const pastEvents = allEvents.filter((e: any) => new Date(e.end_time).getTime() < now);
+  const pastEvents = mapTicketsToEvents(pastTickets);
 
   let displayedMyEvents = [];
   if (myEventsTab === "upcoming") displayedMyEvents = upcomingEvents;
@@ -604,7 +634,7 @@ export default function HomePage() {
             </div>
           )}
 
-          <MyEventsContent activeTab={myEventsTab} events={displayedMyEvents} isLoading={isLoading} />
+          <MyEventsContent activeTab={myEventsTab} events={displayedMyEvents} isLoading={isMyEventsLoading} />
         </section>
 
         {/* For You Section */}

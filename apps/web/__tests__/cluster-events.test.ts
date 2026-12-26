@@ -63,7 +63,9 @@ describe("clustering behaviour", () => {
 
     expect(clusters).toHaveLength(1);
     expect(clusters[0].properties.cluster).toBe(true);
-    expect(clusters[0].properties.point_count).toBe(3);
+    if (clusters[0].properties.cluster) {
+      expect(clusters[0].properties.point_count).toBe(3);
+    }
   });
 
   it("reports a cluster count covering every clustered event", () => {

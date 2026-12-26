@@ -8,9 +8,13 @@
 //! - [`indexer`] – high-throughput, re-org resilient Soroban event indexer
 //!   with producer-consumer pipeline, ledger cursor checkpoints, and
 //!   historical replay (Issue #1174).
+//! - [`inventory_alert_worker`] – background worker that monitors event
+//!   inventory and sends threshold alerts to organizers.
 
 pub mod email_dispatch;
 pub mod indexer;
+pub mod inventory_alert_worker;
 pub mod pow;
 pub mod queue;
 pub mod webhook_dispatcher;
+

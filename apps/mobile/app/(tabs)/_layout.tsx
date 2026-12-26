@@ -2,9 +2,20 @@ import { Tabs } from 'expo-router';
 import React from 'react';
 import { TabBarIcon } from '@/components/navigation/TabBarIcon';
 import { useTheme } from '@/hooks/useTheme';
+import { useAuth } from '@/hooks/useAuth';
+import { hasDraft } from '@/utils/draftStorage';
 
 export default function TabLayout() {
   const { theme, palette, colorScheme } = useTheme();
+  const { user } = useAuth();
+  const [hasUnsavedDraft, setHasUnsavedDraft] = React.useState(false);
+
+  // Check for unsaved drafts when navigating to discover tab
+  React.useEffect(() => {
+    if (user?.walletAddress) {
+      hasDraft(user.walletAddress).then(setHasUnsavedDraft);
+    }
+  }, [user?.walletAddress]);
 
   return (
     <Tabs
@@ -37,6 +48,7 @@ export default function TabLayout() {
           tabBarIcon: ({ color, focused }) => (
             <TabBarIcon name={focused ? 'compass' : 'compass-outline'} color={color} />
           ),
+          tabBarBadge: hasUnsavedDraft ? '✎' : undefined,
         }}
       />
       <Tabs.Screen

@@ -1,21 +1,31 @@
-# <img src="apps/web/public/logo/agora%20logo.svg" alt="Agora Logo" width="50" /> Agora
+# Esure Docs
 
-[![Chromatic](https://chromatic.com/badge?appCode=)](https://www.chromatic.com/)
+The documentation source for the Esure project.
 
-**Plan Events. Bring People Together. Grow Communities.**
+## Product definition
 
-Agora is an event and ticketing platform built for organizers, creators, and communities to create events, sell tickets, and manage attendees with ease. Built on [Stellar](https://stellar.org), it enables fast, low-cost, borderless payments using USDC.
+- [MVP specification](./MVP.md)
+- [System architecture](./ARCHITECTURE.md)
+- [Backend API contract](./API.md)
+- [Scenario format](./SCENARIOS.md)
+- [Issued asset payment lifecycle](./LIFECYCLE_ISSUED_ASSET_PAYMENT.md)
+- [Clean-room Windows and Unix setup](./CLEAN_ROOM_SETUP.md)
+- [Testnet safety checklist](./TESTNET_SAFETY_CHECKLIST.md)
+- [Live Testnet smoke-run guide](./TESTNET_SMOKE_GUIDE.md)
+- [Privacy and retention](./PRIVACY_AND_RETENTION.md)
+- [Contributor backlog](./BACKLOG.md)
 
-**Live Demo:** [https://agora-web-eta.vercel.app/](https://agora-web-eta.vercel.app/)
+## Planned content
 
-## Features
+- Product overview and quick start
+- Scenario authoring guide
+- Frontend and backend integration guides
+- API reference
+- Soroban contract reference
+- Architecture and security decisions
+- Maintainer and contributor guides
 
-- **Event Management**: Create and customize event pages.
-- **Ticketing**: Sell tickets seamlessly with 0% platform fees on the Pro plan.
-- **Payments**: Instant payouts via Stellar USDC.
-- **Community**: Follow organizers and discover events.
-
-## Tech Stack
+## Status
 
 - **Frontend**: Next.js, React, Tailwind CSS, Framer Motion.
 - **Blockchain**: Stellar Smart Contracts (Soroban).
@@ -26,16 +36,7 @@ Agora is an event and ticketing platform built for organizers, creators, and com
 This project is organized as a monorepo:
 
 - [`apps/web`](apps/web/README.md): The main frontend application (Next.js). **Please read the [Frontend Guidelines](apps/web/README.md) regarding styles and components before contributing.**
-- [`apps/mobile`](apps/mobile/README.md): The mobile application (Expo).
-- [`contract`](contract/README.md): Smart contracts and blockchain logic.
-- [`docs`](docs/): Detailed platform documentation and guides.
-
-## 📚 Documentation
-
-- [**Ticket Purchase & Stellar Integration Guide**](docs/payments/ticket-purchase-guide.md): Deep dive into the ticketing technical flow.
-- [**Stellar Testnet Setup Guide**](docs/stellar/testnet-setup-guide.md): Install Freighter, fund via Friendbot, add a USDC trustline, and run your first Testnet purchase.
-- [**Stellar Smart Contracts**](docs/contracts/stellar-contract.md): Overview of our on-chain logic.
-- [**Database Schema**](docs/DATABASE_SCHEMA.md): Detailed view of the system's data model.
+- `contracts`: Smart contracts and blockchain logic.
 
 ## Backend Architecture (Axum)
 
@@ -77,6 +78,10 @@ This separation of concerns allows the backend to scale independently, supports 
 ## Design Resources
 
 - [**Figma Design File**](https://www.figma.com/design/cpRUhrSlBVxGElm18Fa2Uh/Agora-event?node-id=0-1&t=qBlO0jnjQHQaHn2Z-1)
+- [Mobile date, time, and currency behavior](docs/mobile-localization-currency-time.md)
+- [Safe mobile support diagnostics](docs/mobile-support-diagnostics.md)
+- [Mobile data storage and retention inventory](docs/mobile-data-storage-retention.md)
+- [Mobile offline and cached-data behavior](docs/mobile-offline-behavior.md)
 
 ## Contributing
 
@@ -99,8 +104,3 @@ Distributed under the MIT License. See [`LICENSE.md`](LICENSE.md) for more infor
 ---
 
 © 2026 Agora. All rights reserved.
-
-## Handsoff notes
-
-<!-- handsoff-issue-1397 -->
-- #1397: [FRONTEND] Remove debug console.log from create-event form submit

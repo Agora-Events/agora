@@ -12,6 +12,9 @@ export type { AuthUser, SessionResponse };
 const SESSION_ENDPOINT = "/api/auth/session";
 const SIGNOUT_ENDPOINT = "/api/auth/signout";
 
+// Evaluated once at module load — stable across renders.
+const IS_TESTNET_BUILD = process.env.NEXT_PUBLIC_STELLAR_NETWORK === "TESTNET";
+
 const SIGNED_OUT: SessionResponse = { user: null };
 
 async function fetchSession(url: string): Promise<SessionResponse> {
@@ -80,9 +83,6 @@ export function useAuth(): UseAuthResult {
     },
   );
 
-  const isTestnetBuild =
-    process.env.NEXT_PUBLIC_STELLAR_NETWORK === "TESTNET";
-
   // Network state is only polled on testnet builds to avoid unnecessary
   // Freighter calls in production.
   const {
@@ -95,14 +95,14 @@ export function useAuth(): UseAuthResult {
   // Derive effective network correctness:
   // - In production builds, always treat as correct (no wallet gate).
   // - In testnet builds, reflect the live Freighter state.
-  const isCorrectNetwork = !isTestnetBuild || _isCorrectNetwork;
+  const isCorrectNetwork = !IS_TESTNET_BUILD || _isCorrectNetwork;
 
   // A failed session lookup means we cannot prove the user is signed in.
   const user: AuthUser | null = error ? null : (data?.user ?? null);
 
   // Warn the authenticated user once when they are on the wrong network.
   useEffect(() => {
-    if (!isTestnetBuild) return;
+    if (!IS_TESTNET_BUILD) return;
     if (!user || networkLoading) return;
     if (!_isCorrectNetwork) {
       toast.warning(
@@ -111,7 +111,7 @@ export function useAuth(): UseAuthResult {
         { id: "wrong-network", duration: 8_000 },
       );
     }
-  }, [_isCorrectNetwork, user, networkLoading, isTestnetBuild]);
+  }, [_isCorrectNetwork, user, networkLoading]);
 
   const signOut = useCallback(async () => {
     try {

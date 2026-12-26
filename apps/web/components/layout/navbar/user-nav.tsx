@@ -4,6 +4,7 @@ import Link from "next/link";
 import Image from "next/image";
 import { Button } from "@/components/ui/button";
 import { BaseNav, type NavItem } from "./base-nav";
+import { NotificationDropdown } from "@/components/notifications/NotificationDropdown";
 import { useStellarNetwork } from "@/hooks/useStellarNetwork";
 import { NetworkSwitcher } from "@/components/layout/network-switcher";
 
@@ -40,15 +41,9 @@ const USER_NAV_ITEMS: NavItem[] = [
   },
 ];
 
-
-
 const userCta = (
   <Link href="/create-event">
-    <Button
-      backgroundColor="bg-white"
-      textColor="text-black"
-      shadowColor="rgba(0,0,0,1)"
-    >
+    <Button backgroundColor="bg-white" textColor="text-black" shadowColor="rgba(0,0,0,1)">
       <span>Create Your Event</span>
       <Image
         src="/icons/arrow-up-right-01.svg"
@@ -71,8 +66,7 @@ const userCta = (
  * Only visible when NEXT_PUBLIC_STELLAR_NETWORK === "TESTNET".
  */
 function NetworkPill() {
-  const { isCorrectNetwork, currentNetwork, isLoading, requestNetworkSwitch } =
-    useStellarNetwork();
+  const { isCorrectNetwork, currentNetwork, isLoading, requestNetworkSwitch } = useStellarNetwork();
 
   if (process.env.NEXT_PUBLIC_STELLAR_NETWORK !== "TESTNET") return null;
   if (isLoading) return null;
@@ -95,9 +89,7 @@ function NetworkPill() {
       }`}
     >
       <span
-        className={`w-1.5 h-1.5 rounded-full ${
-          isCorrectNetwork ? "bg-green-500" : "bg-red-500"
-        }`}
+        className={`w-1.5 h-1.5 rounded-full ${isCorrectNetwork ? "bg-green-500" : "bg-red-500"}`}
         aria-hidden="true"
       />
       {label}
@@ -108,33 +100,34 @@ function NetworkPill() {
 function UserEndSlot() {
   return (
     <>
-      {/* Testnet/Mainnet switcher — Issue #1541 */}
+      {/* Testnet/Mainnet switcher */}
       <NetworkSwitcher />
 
-      {/* Network status pill — only visible on testnet builds */}
+      {/* Network status pill */}
       <NetworkPill />
 
-      <NotificationDropdown />
-
-      <Link href="/profile">
-        <Button
-          backgroundColor="bg-white"
-          className="relative w-[55.22px] h-[53px] px-0! py-0"
-          textColor="text-black"
-          shadowColor="rgba(0,0,0,1)"
-          aria-label="User profile"
-        >
-          <div className="size-[49px] rounded-full">
-            <Image
-              src="/images/pfp.png"
-              alt="Profile"
-              width={49}
-              height={49}
-              className="group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-transform"
-            />
-          </div>
-        </Button>
-      </Link>
+      <div className="hidden md:flex items-center gap-4 lg:gap-[29px]">
+        <NotificationDropdown />
+        <Link href="/profile">
+          <Button
+            backgroundColor="bg-white"
+            className="relative w-[55.22px] h-[53px] px-0! py-0"
+            textColor="text-black"
+            shadowColor="rgba(0,0,0,1)"
+            aria-label="User profile"
+          >
+            <div className="size-[49px] rounded-full">
+              <Image
+                src="/images/pfp.png"
+                alt="Profile"
+                width={49}
+                height={49}
+                className="group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-transform"
+              />
+            </div>
+          </Button>
+        </Link>
+      </div>
     </>
   );
 }

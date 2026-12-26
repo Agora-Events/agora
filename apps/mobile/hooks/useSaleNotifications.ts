@@ -21,6 +21,7 @@ import * as Notifications from 'expo-notifications';
 import Constants from 'expo-constants';
 
 import { registerPushToken } from '@/services/marketplaceApi';
+import { useNotificationPreferences } from '@/hooks/useNotificationPreferences';
 
 export interface SaleNotificationsState {
   /** The Expo push token, once registered with the backend. */
@@ -44,6 +45,7 @@ function getProjectId(): string | undefined {
 export function useSaleNotifications(enabled: boolean = true): SaleNotificationsState {
   const [token, setToken] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const { preferences, loading: preferencesLoading } = useNotificationPreferences();
 
   const register = useCallback(async () => {
     // Push tokens are a device concept; the web build has no equivalent here.
@@ -77,7 +79,9 @@ export function useSaleNotifications(enabled: boolean = true): SaleNotifications
   }, []);
 
   useEffect(() => {
-    if (!enabled) return;
+    // Respect the saved ticket/order preference before prompting for OS
+    // permission or registering this device for push (issue #1909).
+    if (!enabled || preferencesLoading || !preferences.ticketUpdates) return;
 
     let cancelled = false;
     register().catch((e: unknown) => {
@@ -88,7 +92,7 @@ export function useSaleNotifications(enabled: boolean = true): SaleNotifications
     return () => {
       cancelled = true;
     };
-  }, [enabled, register]);
+  }, [enabled, preferencesLoading, preferences.ticketUpdates, register]);
 
   return { token, error };
 }

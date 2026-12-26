@@ -21,10 +21,10 @@ Create a `.env` file in `apps/mobile` with your backend API URL:
 
 ```bash
 cd apps/mobile
-echo "EXPO_PUBLIC_API_URL=http://localhost:8080" > .env
+echo "EXPO_PUBLIC_API_URL=http://localhost:3001" > .env
 ```
 
-The mobile app defaults to `http://localhost:8080` if no environment variable is set. Point this to your local server (e.g., `http://10.0.2.2:3001` for Android emulator, `http://localhost:3001` for iOS simulator).
+The local API server defaults to port `3001`; the mobile app uses this as its fallback API port. Override it for your platform as needed.
 
 ## Start the App
 
@@ -68,11 +68,11 @@ pnpm start -- -c
 npx expo start --clear
 ```
 
-### Port already in use
-If port `19000` or `19001` is already in use:
+### Metro port already in use
+Metro uses port `8081` by default. If it is already in use:
 
 ```bash
-pnpm start -- --port 19002
+pnpm start -- --port 8082
 ```
 
 ### Metro doesn't find the app

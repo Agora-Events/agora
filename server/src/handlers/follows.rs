@@ -10,9 +10,10 @@ use sqlx::PgPool;
 
 use crate::handlers::auth::extract_auth;
 use crate::models::organizer_profile::OrganizerProfile;
+use crate::notifications::{Notification, NotificationService};
 use crate::utils::error::AppError;
 use crate::utils::pagination::PaginationParams;
-use crate::utils::response::success;
+use crate::utils::response::{created, success};
 
 #[derive(Clone)]
 pub struct FollowState {
@@ -23,6 +24,12 @@ pub struct FollowState {
 pub struct FollowCountResponse {
     pub organizer_id: String,
     pub followers_count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct FollowResponse {
+    pub following: bool,
+    pub created: bool,
 }
 
 /// POST /api/v1/organizers/:id/follow
@@ -66,7 +73,18 @@ pub async fn follow_organizer(
     .execute(&state.pool)
     .await
     {
-        Ok(_) => success(serde_json::json!({}), "Followed successfully").into_response(),
+        Ok(result) => {
+            let is_new = result.rows_affected() > 0;
+            let data = FollowResponse {
+                following: true,
+                created: is_new,
+            };
+            if is_new {
+                created(data, "Followed successfully").into_response()
+            } else {
+                success(data, "Followed successfully").into_response()
+            }
+        }
         Err(e) => {
             tracing::error!("Failed to follow: {:?}", e);
             AppError::DatabaseError(e).into_response()
@@ -110,6 +128,23 @@ pub async fn get_followers_count(
     State(state): State<FollowState>,
     Path(organizer_address): Path<String>,
 ) -> Response {
+    // Ensure organizer exists
+    let exists = match sqlx::query_scalar::<_, Option<String>>(
+        "SELECT address FROM organizer_profiles WHERE address = $1",
+    )
+    .bind(&organizer_address)
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(Some(_)) => true,
+        Ok(None) => false,
+        Err(e) => return AppError::DatabaseError(e).into_response(),
+    };
+    if !exists {
+        return AppError::NotFound(format!("Organizer {organizer_address} not found"))
+            .into_response();
+    }
+
     let count = match sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM user_follows WHERE following_id = $1",
     )
@@ -183,7 +218,9 @@ pub async fn list_following_events(
     Query(pagination): Query<crate::utils::cursor_pagination::CursorParams>,
 ) -> Response {
     use crate::models::event::{populate_is_free, Event};
-    use crate::utils::cursor_pagination::{decode_cursor, encode_cursor, CursorResponse, EventCursor};
+    use crate::utils::cursor_pagination::{
+        decode_cursor, encode_cursor, CursorResponse, EventCursor,
+    };
     let follower = match extract_auth(&headers) {
         Ok(a) => a,
         Err(e) => return e.into_response(),
@@ -192,7 +229,9 @@ pub async fn list_following_events(
     let cursor = match validated.cursor {
         Some(ref c) => match decode_cursor::<EventCursor>(c) {
             Ok(cur) => Some(cur),
-            Err(e) => return AppError::ValidationError(format!("Invalid cursor: {e}")).into_response(),
+            Err(e) => {
+                return AppError::ValidationError(format!("Invalid cursor: {e}")).into_response()
+            }
         },
         None => None,
     };
@@ -247,44 +286,94 @@ pub async fn list_following_events(
     success(resp, "Following events retrieved").into_response()
 }
 
-/// Notify followers when a followed organiser publishes a new event.
-/// Call this after event creation.
-pub async fn notify_followers_on_new_event(pool: &PgPool, organizer_address: &str, event_id: uuid::Uuid) {
-    let followers = match sqlx::query_scalar::<_, String>(
-        "SELECT follower_id FROM user_follows WHERE following_id = $1",
-    )
-    .bind(organizer_address)
-    .fetch_all(pool)
-    .await
-    {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::error!("Failed to fetch followers for notification: {:?}", e);
-            return;
-        }
-    };
+/// Maximum followers loaded per keyset-paginated batch (Issue #1798).
+const FOLLOWER_NOTIFICATION_BATCH_SIZE: i64 = 500;
 
-    // Insert a notification row per follower (if notifications table exists, else log)
-    // We attempt to insert into a generic notifications table; if it doesn't exist, just log.
-    for follower in followers {
-        // Try to insert; ignore errors if table missing
-        let _ = sqlx::query(
-            r#"INSERT INTO notifications (recipient, title, body, metadata)
-               VALUES ($1, $2, $3, $4)"#,
+/// Notify followers when a followed organiser publishes a new event.
+///
+/// Followers are streamed in `follower_id` order in bounded batches so popular
+/// organizers do not require loading every follower into memory at once.
+pub async fn notify_followers_on_new_event(
+    pool: &PgPool,
+    notifications: &NotificationService,
+    organizer_address: &str,
+    event_id: uuid::Uuid,
+) {
+    let subject = "New event from followed organizer".to_string();
+    let body = format!("Organizer {organizer_address} published a new event {event_id}");
+    let mut last_follower_id: Option<String> = None;
+
+    loop {
+        let followers = match sqlx::query_scalar::<_, String>(
+            r#"SELECT follower_id FROM user_follows
+               WHERE following_id = $1
+                 AND ($2::TEXT IS NULL OR follower_id > $2)
+               ORDER BY follower_id ASC
+               LIMIT $3"#,
         )
-        .bind(&follower)
-        .bind("New event from followed organizer")
-        .bind(format!("Organizer {organizer_address} published a new event {event_id}"))
-        .bind(serde_json::json!({"event_id": event_id.to_string(), "organizer": organizer_address}))
-        .execute(pool)
-        .await;
-        tracing::info!("Notified follower {follower} of new event {event_id}");
+        .bind(organizer_address)
+        .bind(last_follower_id.as_deref())
+        .bind(FOLLOWER_NOTIFICATION_BATCH_SIZE)
+        .fetch_all(pool)
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::error!("Failed to fetch followers for notification: {:?}", e);
+                return;
+            }
+        };
+
+        let batch_len = followers.len();
+        if batch_len == 0 {
+            break;
+        }
+
+        for follower in &followers {
+            let notification = Notification {
+                recipient: follower.clone(),
+                subject: subject.clone(),
+                body: body.clone(),
+            };
+            if let Err(e) = notifications.send(&notification).await {
+                tracing::warn!(
+                    "Failed to notify follower {follower} of new event {event_id}: {:?}",
+                    e
+                );
+            } else {
+                tracing::info!("Notified follower {follower} of new event {event_id}");
+            }
+        }
+
+        if batch_len < FOLLOWER_NOTIFICATION_BATCH_SIZE as usize {
+            break;
+        }
+        last_follower_id = followers.last().cloned();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notifications::{NotificationError, NotificationProvider};
+    use std::sync::{Arc, Mutex};
+
+    struct RecordingProvider(Arc<Mutex<Vec<String>>>);
+
+    #[async_trait::async_trait]
+    impl NotificationProvider for RecordingProvider {
+        fn name(&self) -> &'static str {
+            "recording"
+        }
+
+        async fn send(&self, notification: &Notification) -> Result<(), NotificationError> {
+            self.0
+                .lock()
+                .expect("notification record lock")
+                .push(notification.recipient.clone());
+            Ok(())
+        }
+    }
 
     #[test]
     fn test_follow_count_response_serializes() {
@@ -295,5 +384,163 @@ mod tests {
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["followers_count"], 42);
         assert_eq!(json["organizer_id"], "GABC");
+    }
+
+    #[test]
+    fn test_follow_response_new_follow_serializes() {
+        let resp = FollowResponse {
+            following: true,
+            created: true,
+        };
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["following"], true);
+        assert_eq!(json["created"], true);
+    }
+
+    #[test]
+    fn test_follow_response_duplicate_follow_serializes() {
+        let resp = FollowResponse {
+            following: true,
+            created: false,
+        };
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["following"], true);
+        assert_eq!(json["created"], false);
+    }
+
+    /// One notification per follower, including followers on a second batch.
+    #[tokio::test]
+    async fn notify_followers_sends_once_per_follower() {
+        let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+            eprintln!(
+                "Skipping PostgreSQL-backed follower notification test: TEST_DATABASE_URL is unset"
+            );
+            return;
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&database_url)
+            .await
+            .expect("connect test database");
+
+        sqlx::query(
+            "CREATE TEMP TABLE user_follows (
+                follower_id TEXT NOT NULL,
+                following_id TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (follower_id, following_id)
+             )",
+        )
+        .execute(&pool)
+        .await
+        .expect("create temporary user_follows table");
+
+        let organizer = "GORGANIZER";
+        let follower_count = FOLLOWER_NOTIFICATION_BATCH_SIZE as usize + 3;
+        for i in 0..follower_count {
+            sqlx::query("INSERT INTO user_follows (follower_id, following_id) VALUES ($1, $2)")
+                .bind(format!("GFOLLOWER-{i:04}"))
+                .bind(organizer)
+                .execute(&pool)
+                .await
+                .expect("insert follower");
+        }
+        sqlx::query("INSERT INTO user_follows (follower_id, following_id) VALUES ($1, $2)")
+            .bind("GUNRELATED")
+            .bind("GOTHER-ORGANIZER")
+            .execute(&pool)
+            .await
+            .expect("insert unrelated follower");
+
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut service = NotificationService::new();
+        service.register(RecordingProvider(sent.clone()));
+
+        notify_followers_on_new_event(&pool, &service, organizer, uuid::Uuid::new_v4()).await;
+
+        let recipients = sent.lock().expect("notification record lock");
+        assert_eq!(recipients.len(), follower_count);
+        let unique: std::collections::HashSet<_> = recipients.iter().collect();
+        assert_eq!(unique.len(), follower_count);
+        assert!(recipients.iter().all(|r| r.starts_with("GFOLLOWER-")));
+    }
+
+    #[tokio::test]
+    async fn get_followers_count_unknown_organizer_returns_404() {
+        let Ok(database_url) = std::env::var("TEST_DATABASE_URL")
+            .or_else(|_| std::env::var("DATABASE_URL")) else {
+            eprintln!(
+                "Skipping PostgreSQL-backed follower count test: TEST_DATABASE_URL and DATABASE_URL are unset"
+            );
+            return;
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&database_url)
+            .await
+            .expect("connect test database");
+
+        sqlx::query(
+            "CREATE TEMP TABLE IF NOT EXISTS organizer_profiles (
+                address TEXT PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT ''
+             )",
+        )
+        .execute(&pool)
+        .await
+        .expect("create temporary organizer_profiles table");
+
+        sqlx::query(
+            "CREATE TEMP TABLE IF NOT EXISTS user_follows (
+                follower_id TEXT NOT NULL,
+                following_id TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (follower_id, following_id)
+             )",
+        )
+        .execute(&pool)
+        .await
+        .expect("create temporary user_follows table");
+
+        let state = FollowState { pool: pool.clone() };
+        let resp = get_followers_count(
+            State(state.clone()),
+            Path("GUNKNOWN_ORGANIZER".to_string()),
+        )
+        .await;
+
+        assert_eq!(resp.status(), axum::http::StatusCode::NOT_FOUND);
+
+        let body_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let json: serde_json::Value =
+            serde_json::from_slice(&body_bytes).expect("parse json");
+        assert_eq!(
+            json["message"],
+            "Organizer GUNKNOWN_ORGANIZER not found"
+        );
+
+        // Also test an existing organizer with 0 followers returns 200 with followers_count = 0
+        sqlx::query("INSERT INTO organizer_profiles (address) VALUES ($1) ON CONFLICT DO NOTHING")
+            .bind("GKNOWN_ORGANIZER")
+            .execute(&pool)
+            .await
+            .expect("insert organizer");
+
+        let resp_known = get_followers_count(
+            State(state),
+            Path("GKNOWN_ORGANIZER".to_string()),
+        )
+        .await;
+
+        assert_eq!(resp_known.status(), axum::http::StatusCode::OK);
+        let body_bytes_known = axum::body::to_bytes(resp_known.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let json_known: serde_json::Value =
+            serde_json::from_slice(&body_bytes_known).expect("parse json");
+        assert_eq!(json_known["data"]["followers_count"], 0);
+        assert_eq!(json_known["data"]["organizer_id"], "GKNOWN_ORGANIZER");
     }
 }

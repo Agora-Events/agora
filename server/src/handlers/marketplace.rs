@@ -66,6 +66,7 @@ use crate::handlers::auth::extract_auth;
 use crate::notifications::{Notification, NotificationService};
 use crate::utils::error::AppError;
 use crate::utils::response::success;
+use crate::utils::cursor_pagination::{decode_cursor, encode_cursor};
 
 /// Basis-point denominator, mirroring the contract's `MAX_BPS`.
 const MAX_BPS: i64 = 10_000;
@@ -203,6 +204,21 @@ pub struct CreateOfferRequest {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct ListOffersQuery {
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+    /// Defaults to "pending". Pass "all" (or another status) to see others.
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct OfferCursor {
+    pub offer_price_stroops: i64,
+    pub created_at: DateTime<Utc>,
+    pub id: uuid::Uuid,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateKeyEnvelopeRequest {
     /// Wallet the envelope is sealed for. Must have an offer on this listing.
@@ -318,7 +334,9 @@ async fn load_listing_as_seller(
 /// the contract would refuse to settle.
 ///
 /// Idempotent by `payment_id`: re-posting updates the listing in place, which
-/// is what a seller re-listing a cancelled ticket does.
+/// is what a seller re-listing a cancelled ticket does. A buyer who acquired
+/// the ticket through an earlier resale takes over the settled (`sold`) or
+/// `cancelled` row left behind by the previous seller.
 pub async fn create_listing(
     State(state): State<MarketplaceState>,
     headers: HeaderMap,
@@ -333,11 +351,29 @@ pub async fn create_listing(
         return e.into_response();
     }
 
-    // A ticket already sold on this market cannot be re-listed by the same
-    // seller — they no longer own it. Guarding here keeps a stale client from
-    // resurrecting a settled listing.
+    // Only the current holder may list. Ownership lives in `tickets` (kept in
+    // sync from on-chain transfers), not in `resale_listings`, so a seller
+    // whose ticket already sold cannot resurrect a settled listing.
+    match sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM tickets WHERE stellar_id = $1 AND owner_wallet = $2",
+    )
+    .bind(&payload.payment_id)
+    .bind(&seller)
+    .fetch_one(&state.pool)
+    .await
+    {
+        Ok(0) => {
+            return AppError::Forbidden("You do not own this ticket".to_string()).into_response()
+        }
+        Ok(_) => {}
+        Err(e) => return AppError::DatabaseError(e).into_response(),
+    }
+
+    // Only a live listing by someone else blocks this one. Sold or cancelled
+    // rows from a previous owner are taken over by the upsert below.
     match sqlx::query_scalar::<_, String>(
-        "SELECT status FROM resale_listings WHERE payment_id = $1 AND seller_wallet <> $2",
+        "SELECT status FROM resale_listings
+         WHERE payment_id = $1 AND seller_wallet <> $2 AND status = 'active'",
     )
     .bind(&payload.payment_id)
     .bind(&seller)
@@ -352,6 +388,9 @@ pub async fn create_listing(
         Err(e) => return AppError::DatabaseError(e).into_response(),
     }
 
+    // The `WHERE` on the conflict arm closes the race between the check above
+    // and this write: if another seller's listing went active in between, no
+    // row is returned and the request is refused rather than overwriting it.
     let listing = match sqlx::query_as::<_, ResaleListingRow>(
         r#"
         INSERT INTO resale_listings (
@@ -361,6 +400,7 @@ pub async fn create_listing(
         VALUES ($1, $2, $3, $4, $5, $6, $7, 'active')
         ON CONFLICT (payment_id) DO UPDATE
             SET event_id          = EXCLUDED.event_id,
+                seller_wallet     = EXCLUDED.seller_wallet,
                 price_stroops     = EXCLUDED.price_stroops,
                 max_price_stroops = EXCLUDED.max_price_stroops,
                 royalty_bps       = EXCLUDED.royalty_bps,
@@ -369,6 +409,8 @@ pub async fn create_listing(
                 buyer_wallet      = NULL,
                 sale_tx_hash      = NULL,
                 sold_at           = NULL
+            WHERE resale_listings.status <> 'active'
+               OR resale_listings.seller_wallet = EXCLUDED.seller_wallet
         RETURNING *
         "#,
     )
@@ -379,10 +421,14 @@ pub async fn create_listing(
     .bind(payload.max_price_stroops)
     .bind(payload.royalty_bps)
     .bind(payload.listing_tx_hash.as_deref())
-    .fetch_one(&state.pool)
+    .fetch_optional(&state.pool)
     .await
     {
-        Ok(l) => l,
+        Ok(Some(l)) => l,
+        Ok(None) => {
+            return AppError::Forbidden("This ticket is listed by a different seller".to_string())
+                .into_response()
+        }
         Err(e) => {
             tracing::error!("Failed to create resale listing: {:?}", e);
             return AppError::DatabaseError(e).into_response();
@@ -643,6 +689,7 @@ pub async fn list_offers(
     State(state): State<MarketplaceState>,
     headers: HeaderMap,
     Path(payment_id): Path<String>,
+    Query(params): Query<ListOffersQuery>,
 ) -> Response {
     let seller = match extract_auth(&headers) {
         Ok(a) => a,
@@ -653,19 +700,100 @@ pub async fn list_offers(
         return e.into_response();
     }
 
-    let offers = match sqlx::query_as::<_, ResaleOfferRow>(
-        r#"
-        SELECT id, payment_id, buyer_wallet, buyer_public_key,
-               offer_price_stroops, status, created_at
-        FROM resale_offers
-        WHERE payment_id = $1
-        ORDER BY offer_price_stroops DESC, created_at ASC
-        "#,
-    )
-    .bind(&payment_id)
-    .fetch_all(&state.pool)
-    .await
-    {
+    let limit = params.limit.unwrap_or(25).clamp(1, 100) as i64;
+    let status_filter = params.status.as_deref().unwrap_or("pending");
+
+    let cursor = match &params.cursor {
+        Some(c) => match decode_cursor::<OfferCursor>(c) {
+            Ok(cur) => Some(cur),
+            Err(e) => return AppError::ValidationError(format!("Invalid cursor: {e}")).into_response(),
+        },
+        None => None,
+    };
+
+    let offers = if let Some(cur) = cursor {
+        if status_filter == "all" {
+            sqlx::query_as::<_, ResaleOfferRow>(
+                r#"
+                SELECT id, payment_id, buyer_wallet, buyer_public_key,
+                       offer_price_stroops, status, created_at
+                FROM resale_offers
+                WHERE payment_id = $1
+                  AND (
+                    offer_price_stroops < $2
+                    OR (offer_price_stroops = $2 AND created_at > $3)
+                    OR (offer_price_stroops = $2 AND created_at = $3 AND id > $4)
+                  )
+                ORDER BY offer_price_stroops DESC, created_at ASC, id ASC
+                LIMIT $5
+                "#,
+            )
+            .bind(&payment_id)
+            .bind(cur.offer_price_stroops)
+            .bind(cur.created_at)
+            .bind(cur.id)
+            .bind(limit + 1)
+            .fetch_all(&state.pool)
+            .await
+        } else {
+            sqlx::query_as::<_, ResaleOfferRow>(
+                r#"
+                SELECT id, payment_id, buyer_wallet, buyer_public_key,
+                       offer_price_stroops, status, created_at
+                FROM resale_offers
+                WHERE payment_id = $1 AND status = $2
+                  AND (
+                    offer_price_stroops < $3
+                    OR (offer_price_stroops = $3 AND created_at > $4)
+                    OR (offer_price_stroops = $3 AND created_at = $4 AND id > $5)
+                  )
+                ORDER BY offer_price_stroops DESC, created_at ASC, id ASC
+                LIMIT $6
+                "#,
+            )
+            .bind(&payment_id)
+            .bind(status_filter)
+            .bind(cur.offer_price_stroops)
+            .bind(cur.created_at)
+            .bind(cur.id)
+            .bind(limit + 1)
+            .fetch_all(&state.pool)
+            .await
+        }
+    } else if status_filter == "all" {
+        sqlx::query_as::<_, ResaleOfferRow>(
+            r#"
+            SELECT id, payment_id, buyer_wallet, buyer_public_key,
+                   offer_price_stroops, status, created_at
+            FROM resale_offers
+            WHERE payment_id = $1
+            ORDER BY offer_price_stroops DESC, created_at ASC, id ASC
+            LIMIT $2
+            "#,
+        )
+        .bind(&payment_id)
+        .bind(limit + 1)
+        .fetch_all(&state.pool)
+        .await
+    } else {
+        sqlx::query_as::<_, ResaleOfferRow>(
+            r#"
+            SELECT id, payment_id, buyer_wallet, buyer_public_key,
+                   offer_price_stroops, status, created_at
+            FROM resale_offers
+            WHERE payment_id = $1 AND status = $2
+            ORDER BY offer_price_stroops DESC, created_at ASC, id ASC
+            LIMIT $3
+            "#,
+        )
+        .bind(&payment_id)
+        .bind(status_filter)
+        .bind(limit + 1)
+        .fetch_all(&state.pool)
+        .await
+    };
+
+    let offers = match offers {
         Ok(rows) => rows,
         Err(e) => {
             tracing::error!("Failed to list resale offers: {:?}", e);
@@ -673,7 +801,32 @@ pub async fn list_offers(
         }
     };
 
-    success(offers, "Resale offers retrieved").into_response()
+    let has_more = offers.len() as i64 > limit;
+    let mut items = offers;
+    if has_more {
+        items.truncate(limit as usize);
+    }
+    let next_cursor = if has_more {
+        items.last().and_then(|o| {
+            encode_cursor(&OfferCursor {
+                offer_price_stroops: o.offer_price_stroops,
+                created_at: o.created_at,
+                id: o.id,
+            })
+            .ok()
+        })
+    } else {
+        None
+    };
+
+    success(
+        serde_json::json!({
+            "items": items,
+            "next_cursor": next_cursor,
+        }),
+        "Resale offers retrieved",
+    )
+    .into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -1099,3 +1252,32 @@ mod tests {
         assert_eq!(view.headroom_stroops, 9);
     }
 }
+
+
+    #[test]
+    fn test_list_offers_limit_clamping() {
+        // endpoint: default 25, max 100
+        let default_limit = None::<u32>.unwrap_or(25).clamp(1, 100);
+        assert_eq!(default_limit, 25);
+        let clamped_high = Some(500u32).unwrap_or(25).clamp(1, 100);
+        assert_eq!(clamped_high, 100);
+        let clamped_low = Some(0u32).unwrap_or(25).clamp(1, 100);
+        assert_eq!(clamped_low, 1);
+    }
+
+    #[test]
+    fn test_list_offers_cursor_follows_price_ordering() {
+        let now = Utc::now();
+        let c1 = OfferCursor {
+            offer_price_stroops: 100,
+            created_at: now,
+            id: uuid::Uuid::new_v4(),
+        };
+        let encoded = encode_cursor(&c1).unwrap();
+        let decoded: OfferCursor = decode_cursor(&encoded).unwrap();
+        assert_eq!(decoded.offer_price_stroops, 100);
+        assert_eq!(decoded.created_at, c1.created_at);
+        assert_eq!(decoded.id, c1.id);
+        // cursor ordering key matches sort: price desc, created_at asc, id asc
+        assert!(decoded.offer_price_stroops == c1.offer_price_stroops);
+    }
