@@ -358,6 +358,109 @@ class OrganizerApiService {
     };
   }
 
+  // ── Edit published event (issue #2029) ──────────────────────────────────
+
+  /**
+   * Fetch the editable details of a published event the caller owns.
+   * Maps the REST response to the shape expected by `useEditEventForm`.
+   *
+   * Returns `null` when the event is not found (404) so callers can redirect
+   * to the not-found screen rather than show a generic error.
+   */
+  async getEventForEdit(eventId: string): Promise<{
+    id: string;
+    title: string;
+    description: string;
+    category: string;
+    eventDate: string;
+    eventTime: string;
+    locationType: 'physical' | 'virtual';
+    venueName: string;
+    venueAddress: string;
+    virtualLink: string;
+    coverImageUrl: string | null;
+  } | null> {
+    const headers = await this.getAuthHeaders();
+    const response = await fetch(apiUrl(`/events/${encodeURIComponent(eventId)}`), {
+      method: 'GET',
+      headers,
+    });
+
+    if (response.status === 404) return null;
+    if (!response.ok) throw new Error(`Failed to fetch event (${response.status})`);
+
+    const json = await response.json();
+    const data = json?.data ?? json;
+
+    // Parse start_time → date + time strings
+    let eventDate = '';
+    let eventTime = '';
+    if (data.start_time) {
+      const d = new Date(data.start_time);
+      eventDate = d.toISOString().slice(0, 10);
+      eventTime = d.toISOString().slice(11, 16);
+    }
+
+    // Heuristic: if location is a URL it's virtual
+    const location: string = data.location ?? '';
+    const isVirtual = /^https?:\/\//.test(location);
+
+    return {
+      id: String(data.id),
+      title: data.title ?? '',
+      description: data.description ?? '',
+      category: data.category ?? '',
+      eventDate,
+      eventTime,
+      locationType: isVirtual ? 'virtual' : 'physical',
+      venueName: isVirtual ? '' : (location.split(',')[0]?.trim() ?? ''),
+      venueAddress: isVirtual ? '' : location.split(',').slice(1).join(',').trim(),
+      virtualLink: isVirtual ? location : '',
+      coverImageUrl: data.image_url ?? null,
+    };
+  }
+
+  /**
+   * PATCH the event's editable fields. Only the keys the organizer changed
+   * are sent, keeping the payload minimal.
+   *
+   * Throws with the server's error message on non-2xx so the UI can surface
+   * it without discarding unsaved form state.
+   */
+  async updateEvent(
+    eventId: string,
+    patch: {
+      title?: string;
+      description?: string | null;
+      category?: string;
+      location?: string;
+      start_time?: string;
+      image_url?: string | null;
+    }
+  ): Promise<{ id: string }> {
+    const headers = await this.getAuthHeaders();
+    const response = await fetch(apiUrl(`/events/${encodeURIComponent(eventId)}`), {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify(patch),
+    });
+
+    if (!response.ok) {
+      let msg = `Update failed (${response.status})`;
+      try {
+        const body = await response.json();
+        if (typeof body?.message === 'string') msg = body.message;
+        else if (typeof body?.error === 'string') msg = body.error;
+      } catch {
+        // non-JSON body — keep the status-based message
+      }
+      throw new Error(msg);
+    }
+
+    const json = await response.json();
+    return json?.data ?? json;
+  }
+
   // Revoke staff authorization
   async revokeStaffAuthorization(eventId: string, staffWallet: string): Promise<{ success: boolean }> {
     const headers = await this.getAuthHeaders();

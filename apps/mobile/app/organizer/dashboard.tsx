@@ -11,6 +11,7 @@ import {
   Share,
   Alert,
 } from 'react-native';
+import { useRouter } from 'expo-router';
 import Colors from '@/constants/Colors';
 import Button from '@/components/ui/Button';
 import Input from '@/components/ui/Input';
@@ -62,6 +63,7 @@ function getTimestamp(value: unknown): number | null {
 
 export default function OrganizerDashboard() {
   const { user } = useAuth();
+  const router = useRouter();
   const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
   // Event switcher (#1929): only events returned for the organizer's own
   // wallet can be selected.
@@ -691,6 +693,17 @@ export default function OrganizerDashboard() {
                   disabled={broadcastComingSoon}
                 />
               </View>
+              {/* Issue #2029 — edit published event details */}
+              <Button
+                title="✏️ Edit Event Details"
+                variant="secondary"
+                onPress={() =>
+                  router.push(`/edit-event?eventId=${encodeURIComponent(selectedEventId!)}`)
+                }
+                style={styles.editEventBtn}
+                accessibilityLabel="Edit event details"
+                accessibilityHint="Opens the edit form for this event's title, description, venue and schedule"
+              />
             </View>
           </>
         )}
@@ -1022,6 +1035,9 @@ const styles = StyleSheet.create({
   actionButton: {
     flex: 1,
     marginHorizontal: 4,
+  },
+  editEventBtn: {
+    marginTop: 12,
   },
   modal: {
     position: 'absolute',

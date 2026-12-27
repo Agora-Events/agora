@@ -65,9 +65,7 @@ The mobile app communicates with the Agora backend server. When running locally,
 |---|---|---|
 | **iOS Simulator** | `http://localhost:3001` | Shares localhost directly with macOS host |
 | **Android Emulator** | `http://10.0.2.2:3001` | `10.0.2.2` maps to the host machine's loopback interface |
-| **Physical Device** | `http://<YOUR_LAN_IP>:3001` (e.g. `http://192.168.1.150:3001`) | Device and development computer must be connected to the same Wi-Fi network; applies to Expo Go and native builds |
-
-The backend API defaults to port `3001` (`PORT` in `server/.env`). Metro is the JavaScript bundler and normally uses port `8081`; these are separate services.
+| **Physical Device (Expo Go)** | `http://<YOUR_LAN_IP>:3001` (e.g. `http://192.168.1.150:3001`) | Device and development computer must be connected to the same Wi-Fi network |
 
 To start the backend server locally (from repository root), with its environment configured as described in [Development Setup](./DEVELOPMENT_SETUP.md):
 ```bash
@@ -143,27 +141,17 @@ apps/mobile/
 
 ## 8. Troubleshooting Common Issues
 
-### Metro Cache Issues
-If you encounter module resolution errors or stale code:
-```bash
-npx expo start --clear
-# or
-pnpm start -- --reset-cache
-```
+See the [Mobile App (Expo) troubleshooting FAQ](TROUBLESHOOTING.md#mobile-app-expo-troubleshooting) for Metro, backend networking, Expo Go/native-module, camera permission, and secure-storage recovery steps. The backend defaults to port `3001`; Metro defaults to `8081`.
 
-### Port Conflicts
-If Metro's port 8081 is already in use by another process:
-```bash
-pnpm start -- --port 8082
-```
+For organizer staking, event selection, QR/NFC admission, live metrics,
+offline queues, and gate operations, see the
+[Mobile Organizer Guide](mobile-organizer-guide.md).
 
-### Network Request Failures on Physical Device
-1. Confirm your computer and phone are connected to the exact same Wi-Fi network.
-2. Check firewall settings to ensure incoming connections on backend port 3001 are permitted.
-3. Test your computer's LAN IP in your phone's browser: `http://<YOUR_IP>:3001/health`.
+For secure storage, wallet replacement, backup, and recovery, see
+[Mobile Wallet Key Storage and Recovery](mobile-wallet-recovery.md).
 
-### Native module unavailable in Expo Go
-Expo Go does not include `react-native-nfc-manager`, `react-native-hce`, or `react-native-ble-plx`. Install and run a native development build (`npx expo run:android` or `npx expo run:ios`) to test those paths. Use a compatible physical device for NFC/HCE hardware tests; HCE is Android-only.
+For screen-reader, dynamic-type, focus, and touch-target verification, follow
+the [Mobile Accessibility Verification Checklist](mobile-accessibility-checklist.md).
 
 ---
 
@@ -180,4 +168,7 @@ Expo Go does not include `react-native-nfc-manager`, `react-native-hce`, or `rea
    pnpm test
    ```
 3. Commit with concise, descriptive commit messages following the Conventional Commits specification.
-4. Open a pull request against `Agora-Events/agora`.
+4. Complete the
+   [Mobile Accessibility Verification Checklist](mobile-accessibility-checklist.md)
+   for UI changes and include the requested evidence in the pull request.
+5. Open a pull request against `Agora-Events/agora`.

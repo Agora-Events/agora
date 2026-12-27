@@ -2,6 +2,16 @@
 
 Expo / React Native client for the organizer and attendee experience.
 
+See the [Mobile Organizer Guide](../../docs/mobile-organizer-guide.md) for
+organizer setup, staking, event selection, ticket scanning, live metrics,
+and offline gate operations.
+
+See [Mobile Wallet Key Storage and Recovery](../../docs/mobile-wallet-recovery.md)
+before generating, importing, resetting, or uninstalling an Agora wallet.
+
+See [Mobile Accessibility Verification Checklist](../../docs/mobile-accessibility-checklist.md)
+before merging or releasing mobile UI changes.
+
 ## Organizer dashboard metrics
 
 The organizer dashboard (`app/organizer/dashboard.tsx`) displays live scan velocity and gate metrics for the currently selected event.

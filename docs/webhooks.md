@@ -11,14 +11,14 @@ All routes are under `/api/v1/webhooks` and act on the authenticated organizer.
 Authenticate with `Authorization: Bearer <token>` like the other organizer
 endpoints. The organizer is looked up by the wallet address in the token.
 
-| Method & path | Purpose |
-|---|---|
-| `POST /api/v1/webhooks` | Register an endpoint |
-| `GET /api/v1/webhooks` | List your endpoints. The secret is never returned |
-| `DELETE /api/v1/webhooks/:id` | Deactivate an endpoint (`is_active = false`) |
-| `POST /api/v1/webhooks/:id/test` | Send a signed `Ping` delivery right away and return the result |
-| `GET /api/v1/webhooks/failures` | List deliveries that failed every retry (dead-letter queue) |
-| `POST /api/v1/webhooks/failures/:id/retry` | Redeliver one failed message |
+| Method & path                              | Purpose                                                        |
+| ------------------------------------------ | -------------------------------------------------------------- |
+| `POST /api/v1/webhooks`                    | Register an endpoint                                           |
+| `GET /api/v1/webhooks`                     | List your endpoints. The secret is never returned              |
+| `DELETE /api/v1/webhooks/:id`              | Deactivate an endpoint (`is_active = false`)                   |
+| `POST /api/v1/webhooks/:id/test`           | Send a signed `Ping` delivery right away and return the result |
+| `GET /api/v1/webhooks/failures`            | List deliveries that failed every retry (dead-letter queue)    |
+| `POST /api/v1/webhooks/failures/:id/retry` | Redeliver one failed message                                   |
 
 ### Register
 
@@ -54,12 +54,12 @@ deliveries are not retried and are not written to the failure queue.
 
 ## Events
 
-| Event | When it fires | `data` fields |
-|---|---|---|
-| `EventCreated` | An organizer creates an event | `event_id`, `title`, `description`, `created_at` |
-| `TicketScanned` | A ticket QR scan is verified | `ticket_id`, `event_id`, `owner_wallet`, `scanned_at` |
-| `PaymentProcessed` | Accepted on registration, but **no code path dispatches it yet** | — |
-| `Ping` | Only from the test endpoint. You can't subscribe to it | `message` |
+| Event              | When it fires                                                    | `data` fields                                         |
+| ------------------ | ---------------------------------------------------------------- | ----------------------------------------------------- |
+| `EventCreated`     | An organizer creates an event                                    | `event_id`, `title`, `description`, `created_at`      |
+| `TicketScanned`    | A ticket QR scan is verified                                     | `ticket_id`, `event_id`, `owner_wallet`, `scanned_at` |
+| `PaymentProcessed` | Accepted on registration, but **no code path dispatches it yet** | —                                                     |
+| `Ping`             | Only from the test endpoint. You can't subscribe to it           | `message`                                             |
 
 ## Payload envelope
 
@@ -82,11 +82,13 @@ Every delivery is a JSON body with this shape:
 
 Request headers:
 
-| Header | Value |
-|---|---|
-| `Content-Type` | `application/json` |
-| `X-Agora-Event` | Event name |
-| `X-Agora-Signature` | `sha256=` followed by the lowercase hex HMAC-SHA256 of the raw body |
+| Header                 | Value                                                                             |
+| ---------------------- | --------------------------------------------------------------------------------- |
+| `Content-Type`         | `application/json`                                                                |
+| `X-Agora-Event`        | Event name                                                                        |
+| `X-Agora-Signature`    | `sha256=` followed by the lowercase hex HMAC-SHA256 of the raw body               |
+| `X-Agora-Timestamp`    | Unix time in seconds of this delivery attempt                                     |
+| `X-Agora-Signature-V2` | `sha256=` followed by the lowercase hex HMAC-SHA256 of `"{timestamp}.{raw_body}"` |
 
 ## Verifying the signature
 
@@ -100,6 +102,17 @@ the same value `sign_payload(secret, body)` produces on the server.
 3. Compare it to the header with a **constant-time** comparison.
 4. Reject the request with `401` if it doesn't match. Parse the JSON only after it
    matches.
+
+### Rejecting replays with the timestamp
+
+`X-Agora-Signature` only covers the body, so a captured request still verifies
+later. `X-Agora-Signature-V2` is `sha256=<hex>` where `<hex>` is the
+HMAC-SHA256 of `<X-Agora-Timestamp>.<raw body>` (the timestamp header value, a
+dot, then the exact raw body bytes), keyed with the same endpoint secret. Check
+it the same way as above (constant-time compare), then reject the request if
+the timestamp is too old, for example more than 5 minutes from your clock. Each
+retry and redelivery carries a fresh timestamp and signature. The original
+`X-Agora-Signature` header is still sent, unchanged.
 
 ### Test vector
 
@@ -123,8 +136,7 @@ const express = require("express");
 
 function verifyAgoraSignature(rawBody, header, secret) {
   if (typeof header !== "string" || !header.startsWith("sha256=")) return false;
-  const expected =
-    "sha256=" + crypto.createHmac("sha256", secret).update(rawBody).digest("hex");
+  const expected = "sha256=" + crypto.createHmac("sha256", secret).update(rawBody).digest("hex");
   const a = Buffer.from(header, "utf8");
   const b = Buffer.from(expected, "utf8");
   return a.length === b.length && crypto.timingSafeEqual(a, b);
@@ -137,7 +149,7 @@ app.post("/agora/webhooks", express.raw({ type: "application/json" }), (req, res
   const ok = verifyAgoraSignature(
     req.body,
     req.get("X-Agora-Signature"),
-    process.env.AGORA_WEBHOOK_SECRET,
+    process.env.AGORA_WEBHOOK_SECRET
   );
   if (!ok) return res.status(401).send("invalid signature");
 
@@ -184,6 +196,14 @@ def agora_webhook():
 - Any `2xx` response is a successful delivery. Everything else counts as a
   failure, including `3xx`: redirects are not followed.
 - Each attempt times out after **5 seconds**.
+- Before each attempt Agora resolves the endpoint's host and connects to the
+  address it checked, ignoring any proxy environment variables. If any resolved
+  address is not a public one (loopback, private, link-local including the
+  `169.254.169.254` metadata address, shared/CGNAT, reserved, multicast,
+  documentation or unspecified, and IPv6 forms that embed such an IPv4 address),
+  nothing is sent: the delivery goes straight to the dead-letter queue with the
+  generic reason `destination resolves to a disallowed address` in `last_error`
+  and is not retried.
 - Agora makes **3 attempts** per endpoint. After a failed attempt it waits
   **1 second**, then **2 seconds** (doubling backoff), so the last attempt starts
   about 3 seconds after the first.

@@ -1,4 +1,4 @@
-# Mobile app (Expo)
+# Mobile App Setup (Expo)
 
 For native module requirements and the app's URL scheme, platform identifiers, and domain association setup, see the [mobile configuration reference](./MOBILE_CONFIGURATION.md).
 
@@ -93,8 +93,8 @@ pnpm start -- -c
 npx expo start --clear
 ```
 
-### Port already in use
-If Metro's default port `8081` is already in use:
+### Metro port already in use
+Metro uses port `8081` by default. If it is already in use:
 
 ```bash
 pnpm start -- --port 8082

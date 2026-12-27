@@ -25,8 +25,10 @@ import {
   ActivityIndicator,
   TextInput,
   Alert,
+  Platform,
 } from 'react-native';
 import { CameraView, useCameraPermissions } from 'expo-camera';
+import { useIsFocused } from '@react-navigation/native';
 import * as Haptics from 'expo-haptics';
 import Colors from '@/constants/Colors';
 import Button from '@/components/ui/Button';
@@ -43,6 +45,7 @@ const DEFAULT_ZOOM = 0;
 const ZOOM_STEP = 0.1;
 /** Max retries for camera initialization. */
 const MAX_CAMERA_INIT_RETRIES = 3;
+const IS_TORCH_SUPPORTED_PLATFORM = Platform.OS !== 'web';
 
 type CheckInMode = 'checkin' | 'checkout';
 type ScanState = 'scanning' | 'processing' | 'success' | 'duplicate' | 'invalid' | 'expired' | 'error';
@@ -124,6 +127,7 @@ function formatCameraError(state: CameraInitState): { title: string; message: st
 export default function QrScannerScreen() {
   const router = useRouter();
   const [permission, requestPermission] = useCameraPermissions();
+  const isFocused = useIsFocused();
   const [mode, setMode] = useState<CheckInMode>('checkin');
   const [state, setState] = useState<ScanState>('scanning');
   const [message, setMessage] = useState<string>('Point the camera at a ticket QR code.');
@@ -140,6 +144,12 @@ export default function QrScannerScreen() {
   const [cameraInitState, setCameraInitState] = useState<CameraInitState>('checking');
   const [cameraInitRetries, setCameraInitRetries] = useState(0);
   const cameraReadyRef = useRef(false);
+
+  useEffect(() => {
+    if (!isFocused || !permission?.granted) {
+      setTorch(false);
+    }
+  }, [isFocused, permission?.granted]);
 
   const handleCameraReady = useCallback(() => {
     // Expo Camera exposes zoom support via the camera's available zoom range.
@@ -335,7 +345,7 @@ export default function QrScannerScreen() {
   }, [eventId, manualRef, manualBusy, mode, resolveScan]);
 
   // Render camera error recovery UI
-  if (cameraInitState !== 'ready') {
+  if (cameraInitState !== 'ready' && cameraInitState !== 'checking') {
     const errorInfo = formatCameraError(cameraInitState);
     const isPermissionError = cameraInitState === 'permission_denied';
 
@@ -456,19 +466,19 @@ export default function QrScannerScreen() {
         </Pressable>
       </View>
 
-      <CameraView
-        style={styles.camera}
-        facing="back"
-        enableTorch={torch}
-        zoom={zoomRange ? zoom : undefined}
-        onCameraReady={handleCameraReady}
-        onBarcodeScanned={state === 'scanning' ? handleBarcodeScanned : undefined}
-        barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
-        // Force remount on retry by using cameraInitRetries as key
-        key={`camera-${cameraInitRetries}`}
-        // Handle camera initialization errors
-        onError={handleCameraError}
-      />
+      {isFocused && permission.granted ? (
+        <CameraView
+          style={styles.camera}
+          facing="back"
+          enableTorch={torch && IS_TORCH_SUPPORTED_PLATFORM}
+          zoom={zoomRange ? zoom : undefined}
+          onCameraReady={handleCameraReady}
+          onBarcodeScanned={state === 'scanning' ? handleBarcodeScanned : undefined}
+          barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
+          key={`camera-${cameraInitRetries}`}
+          onError={handleCameraError}
+        />
+      ) : null}
 
       {zoomRange ? (
         <View style={styles.zoomRow}>
@@ -503,13 +513,16 @@ export default function QrScannerScreen() {
       <View style={styles.controlsRow}>
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={torch ? 'Turn torch off' : 'Turn torch on'}
-          accessibilityHint="Toggles the camera flashlight for low-light scanning"
-          accessibilityState={{ selected: torch }}
-          style={[styles.torchButton, torch && styles.torchButtonActive]}
+          accessibilityLabel={IS_TORCH_SUPPORTED_PLATFORM ? (torch ? 'Turn torch off' : 'Turn torch on') : 'Torch unavailable'}
+          accessibilityHint={IS_TORCH_SUPPORTED_PLATFORM ? 'Toggles the camera flashlight for low-light scanning' : 'The flashlight is unavailable on this platform.'}
+          accessibilityState={{ selected: torch, disabled: !IS_TORCH_SUPPORTED_PLATFORM }}
+          style={[styles.torchButton, torch && styles.torchButtonActive, !IS_TORCH_SUPPORTED_PLATFORM && styles.torchButtonDisabled]}
+          disabled={!IS_TORCH_SUPPORTED_PLATFORM}
           onPress={() => setTorch((prev) => !prev)}
         >
-          <Text style={styles.torchButtonText}>{torch ? 'Torch On' : 'Torch Off'}</Text>
+          <Text style={styles.torchButtonText}>
+            {IS_TORCH_SUPPORTED_PLATFORM ? (torch ? 'Torch On' : 'Torch Off') : 'Torch unavailable'}
+          </Text>
         </Pressable>
         <Pressable
           accessibilityRole="button"
@@ -700,6 +713,9 @@ const styles = StyleSheet.create({
   torchButtonActive: {
     backgroundColor: Colors.primary,
     borderColor: Colors.primary,
+  },
+  torchButtonDisabled: {
+    opacity: 0.5,
   },
   torchButtonText: {
     color: Colors.primaryText,
