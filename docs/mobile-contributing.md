@@ -2,6 +2,8 @@
 
 Welcome to the Agora Mobile contributing guide! This guide covers everything you need to know to set up your local development environment, run the mobile app using Expo, connect to the backend server, and execute tests.
 
+For platform identifiers, URL associations, and native-module runtime requirements, see the [mobile configuration reference](./MOBILE_CONFIGURATION.md).
+
 ---
 
 ## 1. Overview & Architecture
@@ -22,9 +24,9 @@ Before getting started, make sure you have installed:
 - **Node.js:** v18.x or later (v20+ recommended)
 - **Package Manager:** `pnpm` (version 10+)
 - **Mobile Environment (choose one or more):**
-  - **Physical Device:** Install the **Expo Go** app from the App Store (iOS) or Google Play Store (Android).
-  - **iOS Simulator:** Requires macOS with Xcode and Xcode Command Line Tools installed.
-  - **Android Emulator:** Requires Android Studio with Android SDK and an Android Virtual Device (AVD) configured.
+   - **Expo Go:** Install the app from the App Store or Google Play for Expo Go-compatible features.
+   - **iOS native build:** Requires macOS with Xcode and Xcode Command Line Tools.
+   - **Android native build:** Requires Android Studio, Android SDK, and an Android Virtual Device (AVD) or physical device.
 
 ---
 
@@ -65,7 +67,7 @@ The mobile app communicates with the Agora backend server. When running locally,
 | **Android Emulator** | `http://10.0.2.2:3001` | `10.0.2.2` maps to the host machine's loopback interface |
 | **Physical Device (Expo Go)** | `http://<YOUR_LAN_IP>:3001` (e.g. `http://192.168.1.150:3001`) | Device and development computer must be connected to the same Wi-Fi network |
 
-To start the backend server locally (from repository root):
+To start the backend server locally (from repository root), with its environment configured as described in [Development Setup](./DEVELOPMENT_SETUP.md):
 ```bash
 cargo run --manifest-path server/Cargo.toml
 ```
@@ -88,7 +90,7 @@ Once Metro is running, press one of the following interactive shortcuts in your 
 - `r` — Reload the connected app
 - `c` — Clear Metro bundler cache
 
-To scan the QR code on a physical device, open the **Expo Go** app and scan the terminal QR code.
+To scan the QR code on a physical device, open **Expo Go** for Expo Go-compatible features. NFC, Android HCE, and BLE require a native development build because their native modules are not included in Expo Go. Build locally with `npx expo run:android` or `npx expo run:ios` from `apps/mobile` (iOS requires macOS/Xcode). Rebuild after native dependency or app-configuration changes. See the [runtime and feature matrix](./MOBILE_CONFIGURATION.md#expo-go-and-native-builds) before choosing a runtime.
 
 ---
 
