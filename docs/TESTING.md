@@ -54,7 +54,7 @@ All backend API calls are stubbed with `cy.intercept()` — no live database req
 
 Visual snapshot tests guard the **Neubrutalist design system** (hard borders, specific drop-shadow offsets, accent colour tokens) against accidental CSS regressions.
 
-Four core components are tested in both **light** and **dark** mode, producing **8 base snapshots**:
+Five component/state entries are tested in both **light** and **dark** mode, producing **10 base snapshots**:
 
 | Component | Light snapshot | Dark snapshot |
 |---|---|---|
