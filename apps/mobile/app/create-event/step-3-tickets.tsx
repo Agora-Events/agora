@@ -6,8 +6,9 @@ import {
   ScrollView,
   Pressable,
   Alert,
+  BackHandler,
 } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useRouter, useFocusEffect } from 'expo-router';
 import Colors from '@/constants/Colors';
 import Input from '@/components/ui/Input';
 import Button from '@/components/ui/Button';
@@ -128,10 +129,22 @@ export default function Step3Tickets() {
     router.push('/create-event/step-4-review');
   };
 
-  const handleBack = () => {
+  const handleBack = React.useCallback(() => {
     form.setTiers(tiers);
+    form.goToStep(2);
     router.back();
-  };
+  }, [form, tiers, router]);
+
+  // Android system-back on step 3 goes to step 2 (same as the in-app Back button).
+  useFocusEffect(
+    React.useCallback(() => {
+      const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+        handleBack();
+        return true;
+      });
+      return () => subscription.remove();
+    }, [handleBack]),
+  );
 
   return (
     <ScrollView
