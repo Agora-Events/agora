@@ -105,7 +105,7 @@ export default function TicketsScreen() {
       ]}
       onPress={() => router.push({ pathname: '/ticket/[id]', params: { id: ticket.id } })}
       accessibilityRole="button"
-      accessibilityLabel={`${ticket.eventTitle}, ${ticket.date}, ${ticket.seat}, ticket ${ticket.id}`}
+      accessibilityLabel={`${ticket.eventTitle}, ${ticket.date}, Tier: ${ticket.tierName || ticket.seat}, ticket ${ticket.id}`}
       accessibilityHint="Opens ticket details and entry QR code"
     >
       <View style={styles.ticketHeader}>
@@ -131,8 +131,18 @@ export default function TicketsScreen() {
           <Text style={[styles.value, { color: theme.text }]}>{ticket.date}</Text>
         </View>
         <View>
-          <Text style={[styles.label, { color: theme.icon }]}>Section/Seat</Text>
-          <Text style={[styles.value, { color: theme.text }]}>{ticket.seat}</Text>
+          <Text
+            style={[styles.label, { color: theme.icon }]}
+            accessibilityLabel="Ticket tier"
+          >
+            Ticket Tier
+          </Text>
+          <Text
+            style={[styles.value, { color: theme.text }]}
+            accessibilityLabel={ticket.tierName || ticket.seat}
+          >
+            {ticket.tierName || ticket.seat}
+          </Text>
         </View>
       </View>
 
